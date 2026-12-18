@@ -13,7 +13,11 @@ if str(WORKSPACE_ROOT) not in sys.path:
     sys.path.insert(0, str(WORKSPACE_ROOT))
 
 from astrbot_plugin_group_lite.core.buffer import GroupMessageBuffer
-from astrbot_plugin_group_lite.core.context_manager import ChunkContextManager
+from astrbot_plugin_group_lite.core.context_manager import (
+    ChunkContextManager,
+    LLMCacheTracker,
+    extract_llm_usage,
+)
 from astrbot_plugin_group_lite.core.limiter import RateLimiter
 from astrbot_plugin_group_lite.memory.db import MemoryDB
 from astrbot_plugin_group_lite.memory.retriever import MemoryRetriever
@@ -143,6 +147,81 @@ class TestMultimodalTemplates(unittest.TestCase):
         dumped = json.dumps(body, ensure_ascii=False)
         self.assertIn("girl_01", dumped)
         self.assertEqual(body["text"], '她说："你好\n世界"')
+
+
+class TestLLMCacheTracker(unittest.TestCase):
+    def test_extract_and_track_multiple_providers(self) -> None:
+        from types import SimpleNamespace
+
+        tracker = LLMCacheTracker()
+
+        # 1. AstrBot 标准化 resp.usage
+        r1 = SimpleNamespace(
+            usage=SimpleNamespace(input_cached=2000, input_other=500, output=100),
+            raw_completion=None,
+        )
+        self.assertEqual(tracker.record(r1), (2500, 2000, 100))
+
+        # 2. OpenAI / DeepSeek raw_completion (prompt_tokens_details.cached_tokens)
+        r2 = SimpleNamespace(
+            usage=None,
+            raw_completion=SimpleNamespace(
+                usage=SimpleNamespace(
+                    prompt_tokens=3000,
+                    completion_tokens=200,
+                    prompt_tokens_details=SimpleNamespace(cached_tokens=2400),
+                )
+            ),
+        )
+        self.assertEqual(tracker.record(r2), (3000, 2400, 200))
+
+        # 3. DeepSeek prompt_cache_hit_tokens 补充到未映射 cached 的 resp.usage
+        r3 = SimpleNamespace(
+            usage=SimpleNamespace(input_cached=0, input_other=1000, output=50),
+            raw_completion={
+                "usage": {
+                    "prompt_tokens": 1000,
+                    "completion_tokens": 50,
+                    "prompt_cache_hit_tokens": 800,
+                    "prompt_cache_miss_tokens": 200,
+                }
+            },
+        )
+        self.assertEqual(tracker.record(r3), (1000, 800, 50))
+
+        # 4. Anthropic 风格
+        r4 = SimpleNamespace(
+            usage=None,
+            raw_completion={
+                "usage": {
+                    "input_tokens": 200,
+                    "cache_read_input_tokens": 1500,
+                    "cache_creation_input_tokens": 300,
+                    "output_tokens": 120,
+                }
+            },
+        )
+        self.assertEqual(extract_llm_usage(r4), (2000, 1500, 120))
+
+        # 5. Gemini 风格
+        r5 = SimpleNamespace(
+            usage=None,
+            raw_completion={
+                "usage_metadata": {
+                    "prompt_token_count": 4000,
+                    "cached_content_token_count": 3000,
+                    "candidates_token_count": 150,
+                }
+            },
+        )
+        self.assertEqual(extract_llm_usage(r5), (4000, 3000, 150))
+
+        stats = tracker.get_stats()
+        self.assertEqual(stats["responses_with_usage"], 3)
+        self.assertEqual(stats["total_input_tokens"], 6500)
+        self.assertEqual(stats["total_cached_tokens"], 5200)
+        self.assertEqual(stats["total_hit_rate_pct"], 80.0)
+        self.assertEqual(stats["last_hit_rate_pct"], 80.0)
 
 
 if __name__ == "__main__":

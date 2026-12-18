@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 import uuid
 from pathlib import Path
@@ -10,7 +11,7 @@ from typing import Any
 from astrbot.api import AstrBotConfig
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import Image, Plain, Record
-from astrbot.api.provider import ProviderRequest
+from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star, StarTools, register
 
 try:
@@ -18,7 +19,7 @@ try:
 except ImportError:  # 兼容旧版 AstrBot
     TextPart = None
 
-from .core import ChunkContextManager, GroupMessageBuffer, RateLimiter
+from .core import ChunkContextManager, GroupMessageBuffer, LLMCacheTracker, RateLimiter
 from .memory import EmbeddingClient, MemoryDB, MemoryRetriever, MemorySummarizer
 from .multimodal import VisionService
 from .multimodal.t2i import (
@@ -30,6 +31,22 @@ from .multimodal.t2i import (
 from .multimodal.tts import BaseTTSAdapter, GenericHTTPTTSAdapter, OpenAITTSAdapter
 
 logger = logging.getLogger("astrbot_plugin_group_lite")
+
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
+
+_T2I_PROMPT_TRANSLATE_SYS = (
+    "You are an expert prompt engineer for anime/illustration image generation models (Anima / SDXL / Danbooru-tag models). "
+    "Convert the user's description into concise, concrete English comma-separated Danbooru-style tags and visual descriptors.\n"
+    "Rules:\n"
+    "1. Output ONLY the English prompt text. No explanations, no quotes, no markdown, no Chinese characters.\n"
+    "2. Do NOT add generic quality boilerplate like 'masterpiece, best quality, score_9' (the workflow already prepends them).\n"
+    "3. Focus on visual details: subject (e.g. 1girl, 1boy), appearance, clothing, expression, pose, background, lighting, camera angle."
+)
+
+_T2I_NEG_TRANSLATE_SYS = (
+    "Translate the user's negative image prompt into concise English comma-separated tags. "
+    "Output ONLY the English tags, no explanations, no quotes, no Chinese characters."
+)
 
 
 @register(
@@ -111,6 +128,7 @@ class GroupLitePlugin(Star):
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._t2i_calls: int = 0
         self._tts_calls: int = 0
+        self.llm_cache_tracker = LLMCacheTracker()
 
     # -------------------- 初始化辅助 --------------------
 
@@ -423,6 +441,25 @@ class GroupLitePlugin(Star):
         except Exception as exc:
             logger.debug("Optional conversation history sync skipped: %s", exc)
 
+    @filter.on_llm_response()
+    async def on_llm_response(self, event: AstrMessageEvent, resp: LLMResponse) -> None:
+        """记录大模型服务端真实返回的 Prompt Cache 命中 Token 统计。"""
+        parsed = self.llm_cache_tracker.record(resp)
+        if parsed is None:
+            logger.debug("LLM response without usage metadata.")
+            return
+        inp, cached, out = parsed
+        cur_rate = (cached / inp * 100.0) if inp > 0 else 0.0
+        total_stats = self.llm_cache_tracker.get_stats()
+        logger.info(
+            "[LLM Cache] 本次命中 %d/%d tokens (%.1f%%) | 输出 %d tokens | 累计命中率 %.1f%%",
+            cached,
+            inp,
+            cur_rate,
+            out,
+            total_stats["total_hit_rate_pct"],
+        )
+
     # -------------------- LLM Tools（精简固定集合，防缓存抖动） --------------------
 
     @filter.llm_tool(name="generate_group_image")
@@ -437,8 +474,8 @@ class GroupLitePlugin(Star):
         """根据描述生成一张图片并直接发送到当前群聊。当群友明确要求画图、生图、配图时调用。
 
         Args:
-            prompt (string): 详细的英文或中文画面描述提示词。
-            negative_prompt (string): 可选的负面提示词，描述不想出现的元素。
+            prompt (string): 必须使用英文（禁止中文）。请转换为逗号分隔的英文画面标签/视觉描述（Danbooru 风格，如 "1girl, silver hair, blue eyes, school uniform, standing under cherry blossoms, soft sunlight"），不要重复添加 masterpiece/best quality 等通用画质前缀。
+            negative_prompt (string): 可选，必须使用英文逗号分隔的负面提示词，描述不想出现的元素。
             width (number): 图片宽度像素，默认 1024。
             height (number): 图片高度像素，默认 1024。
         """
@@ -480,6 +517,46 @@ class GroupLitePlugin(Star):
 
     # -------------------- 多模态核心执行（含队列与离线降级） --------------------
 
+    async def _translate_t2i_text(
+        self,
+        event: AstrMessageEvent,
+        text: str,
+        *,
+        is_negative: bool = False,
+    ) -> str:
+        """若提示词包含中日韩字符，自动调用轻量模型转写为英文视觉标签（纯英文时零开销直接返回）。"""
+        raw = (text or "").strip()
+        if not raw or not _CJK_RE.search(raw):
+            return raw
+
+        provider = self._get_provider(
+            str(self._mem_cfg.get("summary_provider_id", "")),
+            event,
+        )
+        if provider is None:
+            return raw
+
+        sys_prompt = _T2I_NEG_TRANSLATE_SYS if is_negative else _T2I_PROMPT_TRANSLATE_SYS
+        try:
+            resp = await asyncio.wait_for(
+                provider.text_chat(prompt=raw, system_prompt=sys_prompt),
+                timeout=15.0,
+            )
+            translated = str(getattr(resp, "completion_text", "") or "").strip()
+            translated = translated.strip("`\"' \n\r")
+            translated = re.sub(r"[\r\n]+", ", ", translated)
+            if translated:
+                logger.info(
+                    "T2I %s translated: %s -> %s",
+                    "negative_prompt" if is_negative else "prompt",
+                    raw,
+                    translated,
+                )
+                return translated
+        except Exception as exc:
+            logger.warning("T2I prompt translation failed, fallback to original: %s", exc)
+        return raw
+
     async def _execute_t2i(
         self,
         event: AstrMessageEvent,
@@ -496,9 +573,15 @@ class GroupLitePlugin(Star):
         self.t2i_limiter.mark_used(uid)
         async with self.t2i_limiter.semaphore:
             try:
+                en_prompt = await self._translate_t2i_text(event, prompt, is_negative=False)
+                en_negative = (
+                    await self._translate_t2i_text(event, negative_prompt, is_negative=True)
+                    if negative_prompt
+                    else ""
+                )
                 res = await self.t2i_adapter.generate(
-                    prompt=prompt,
-                    negative_prompt=negative_prompt,
+                    prompt=en_prompt,
+                    negative_prompt=en_negative,
                     width=max(256, min(2048, width)),
                     height=max(256, min(2048, height)),
                 )
@@ -579,10 +662,29 @@ class GroupLitePlugin(Star):
         """查看缓存稳定率、识图去重命中率与群记忆统计"""
         gid = self._get_group_id(event)
         ctx_s = self.ctx_manager.get_stats()
+        llm_s = self.llm_cache_tracker.get_stats()
         vis_s = self.vision.get_stats()
         db_s = self.db.get_stats(gid or None)
+
+        if llm_s["responses_with_usage"] > 0:
+            llm_cache_line = (
+                f"- 大模型缓存命中: {llm_s['total_hit_rate_pct']}% "
+                f"(累计命中 {llm_s['total_cached_tokens']:,} / 输入 {llm_s['total_input_tokens']:,} tokens，"
+                f"输出 {llm_s['total_output_tokens']:,} tokens，统计 {llm_s['responses_with_usage']} 次)\n"
+                f"- 最近一次调用: 命中 {llm_s['last_cached_tokens']:,} / {llm_s['last_input_tokens']:,} tokens "
+                f"({llm_s['last_hit_rate_pct']}%)\n"
+            )
+        elif llm_s["responses_without_usage"] > 0:
+            llm_cache_line = (
+                f"- 大模型缓存命中: 暂无 usage 数据（已收到 {llm_s['responses_without_usage']} 次响应，"
+                f"当前模型/中转未返回 usage 字段）\n"
+            )
+        else:
+            llm_cache_line = "- 大模型缓存命中: 暂无数据（尚未产生 LLM 对话）\n"
+
         report = (
             "【GroupLite 运行统计】\n"
+            f"{llm_cache_line}"
             f"- 前缀稳定请求率: {ctx_s['stable_prefix_ratio_pct']}% "
             f"({ctx_s['stable_prefix_requests']}/{ctx_s['total_requests']}，块淘汰 {ctx_s['total_evictions']} 次)\n"
             f"- 块状截断参数: max_turns={ctx_s['max_turns']}, evict_chunk={ctx_s['evict_chunk']}\n"

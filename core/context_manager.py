@@ -130,3 +130,159 @@ class ChunkContextManager:
             "max_turns": self.max_turns,
             "evict_chunk": self.evict_chunk,
         }
+
+
+def _get_field(obj: Any, name: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _to_int(val: Any) -> int:
+    try:
+        return max(0, int(val)) if val is not None else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def extract_llm_usage(resp: Any) -> tuple[int, int, int] | None:
+    """从 AstrBot LLMResponse 及其 raw_completion 提取 (input_tokens, cached_tokens, output_tokens)。
+
+    兼容：
+    - AstrBot 标准化 resp.usage (input_cached / input_other / output)
+    - OpenAI / DeepSeek / 火山等兼容接口 (prompt_tokens, prompt_tokens_details.cached_tokens, prompt_cache_hit_tokens)
+    - Anthropic (input_tokens, cache_read_input_tokens, cache_creation_input_tokens, output_tokens)
+    - Gemini (usage_metadata.prompt_token_count, cached_content_token_count, candidates_token_count)
+    """
+    std_input = 0
+    std_cached = 0
+    std_output = 0
+
+    usage = _get_field(resp, "usage")
+    if usage is not None:
+        u_cached = _to_int(_get_field(usage, "input_cached"))
+        u_other = _to_int(_get_field(usage, "input_other"))
+        u_out = _to_int(_get_field(usage, "output"))
+        if (u_cached + u_other) > 0 or u_out > 0:
+            std_cached = u_cached
+            std_input = u_cached + u_other
+            std_output = u_out
+
+    raw_input = 0
+    raw_cached = 0
+    raw_output = 0
+
+    raw = _get_field(resp, "raw_completion")
+    if raw is not None:
+        r_usage = _get_field(raw, "usage")
+        if r_usage is not None:
+            # 1) OpenAI / DeepSeek 风格
+            prompt_tokens = _to_int(_get_field(r_usage, "prompt_tokens"))
+            completion_tokens = _to_int(_get_field(r_usage, "completion_tokens"))
+            details = _get_field(r_usage, "prompt_tokens_details")
+            cached_from_details = _to_int(_get_field(details, "cached_tokens"))
+            ds_hit = _to_int(_get_field(r_usage, "prompt_cache_hit_tokens"))
+            ds_miss = _to_int(_get_field(r_usage, "prompt_cache_miss_tokens"))
+
+            # 2) Anthropic 风格
+            anth_input = _to_int(_get_field(r_usage, "input_tokens"))
+            anth_cache_read = _to_int(_get_field(r_usage, "cache_read_input_tokens"))
+            anth_cache_create = _to_int(_get_field(r_usage, "cache_creation_input_tokens"))
+            anth_out = _to_int(_get_field(r_usage, "output_tokens"))
+
+            if prompt_tokens > 0 or ds_hit > 0 or ds_miss > 0:
+                raw_cached = max(cached_from_details, ds_hit)
+                raw_input = prompt_tokens if prompt_tokens > 0 else (ds_hit + ds_miss)
+                raw_output = completion_tokens
+            elif anth_input > 0 or anth_cache_read > 0 or anth_cache_create > 0:
+                raw_cached = anth_cache_read
+                raw_input = anth_input + anth_cache_read + anth_cache_create
+                raw_output = anth_out
+
+        # 3) Gemini 风格
+        if raw_input == 0:
+            g_meta = _get_field(raw, "usage_metadata") or _get_field(raw, "usageMetadata")
+            if g_meta is not None:
+                raw_input = _to_int(
+                    _get_field(g_meta, "prompt_token_count")
+                    or _get_field(g_meta, "promptTokenCount")
+                )
+                raw_cached = _to_int(
+                    _get_field(g_meta, "cached_content_token_count")
+                    or _get_field(g_meta, "cachedContentTokenCount")
+                )
+                raw_output = _to_int(
+                    _get_field(g_meta, "candidates_token_count")
+                    or _get_field(g_meta, "candidatesTokenCount")
+                )
+
+    # 优先使用有缓存明细的结果；两者均有数据时以较完整的为准
+    if std_input > 0:
+        final_input = std_input
+        final_cached = std_cached
+        final_output = std_output
+        if final_cached == 0 and raw_cached > 0:
+            final_cached = raw_cached
+            if raw_input >= raw_cached:
+                final_input = raw_input
+        return (final_input, min(final_cached, final_input), final_output)
+
+    if raw_input > 0 or raw_output > 0:
+        return (raw_input, min(raw_cached, raw_input), raw_output)
+
+    return None
+
+
+class LLMCacheTracker:
+    """累计统计大模型服务端真实返回的 Prompt Cache 命中 Token。"""
+
+    def __init__(self) -> None:
+        self.responses_with_usage: int = 0
+        self.responses_without_usage: int = 0
+        self.total_input_tokens: int = 0
+        self.total_cached_tokens: int = 0
+        self.total_output_tokens: int = 0
+        self.last_input_tokens: int = 0
+        self.last_cached_tokens: int = 0
+        self.last_output_tokens: int = 0
+
+    def record(self, resp: Any) -> tuple[int, int, int] | None:
+        parsed = extract_llm_usage(resp)
+        if parsed is None:
+            self.responses_without_usage += 1
+            return None
+        inp, cached, out = parsed
+        self.responses_with_usage += 1
+        self.total_input_tokens += inp
+        self.total_cached_tokens += cached
+        self.total_output_tokens += out
+        self.last_input_tokens = inp
+        self.last_cached_tokens = cached
+        self.last_output_tokens = out
+        return parsed
+
+    def get_stats(self) -> dict[str, Any]:
+        total_rate = (
+            round(self.total_cached_tokens / self.total_input_tokens * 100, 1)
+            if self.total_input_tokens > 0
+            else 0.0
+        )
+        last_rate = (
+            round(self.last_cached_tokens / self.last_input_tokens * 100, 1)
+            if self.last_input_tokens > 0
+            else 0.0
+        )
+        return {
+            "responses_with_usage": self.responses_with_usage,
+            "responses_without_usage": self.responses_without_usage,
+            "total_input_tokens": self.total_input_tokens,
+            "total_cached_tokens": self.total_cached_tokens,
+            "total_output_tokens": self.total_output_tokens,
+            "total_hit_rate_pct": total_rate,
+            "last_input_tokens": self.last_input_tokens,
+            "last_cached_tokens": self.last_cached_tokens,
+            "last_output_tokens": self.last_output_tokens,
+            "last_hit_rate_pct": last_rate,
+        }
