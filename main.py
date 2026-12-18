@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-import logging
+import hashlib
+import json
 import re
 import time
 import uuid
@@ -127,6 +128,7 @@ class GroupLitePlugin(Star):
         self._t2i_calls: int = 0
         self._tts_calls: int = 0
         self.llm_cache_tracker = LLMCacheTracker()
+        self._last_prefix_fp: dict[str, tuple[str, str, str]] = {}
 
     # -------------------- 初始化辅助 --------------------
 
@@ -303,7 +305,9 @@ class GroupLitePlugin(Star):
     async def on_group_message(self, event: AstrMessageEvent) -> None:
         """静默旁听群消息：写入内存环形队列；silent_all 模式下后台识图；达阈值时后台提炼记忆。"""
         group_id = self._get_group_id(event)
+        scope_key = group_id or str(getattr(event, "unified_msg_origin", "global"))
         if not self._is_group_enabled(group_id):
+            self._log_llm_request_snapshot(scope_key, req, dyn_chars=0)
             return
 
         text = self._extract_plain_text(event)
@@ -356,7 +360,9 @@ class GroupLitePlugin(Star):
     async def on_llm_request(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
         """接管块状上下文截断 + 后置注入动态记忆/旁听/识图，严格保护 system_prompt 静态前缀。"""
         group_id = self._get_group_id(event)
+        scope_key = group_id or str(getattr(event, "unified_msg_origin", "global"))
         if not self._is_group_enabled(group_id):
+            self._log_llm_request_snapshot(scope_key, req, dyn_chars=0)
             return
 
         # 1. 块状上下文淘汰（核心提缓存手段）
@@ -426,6 +432,66 @@ class GroupLitePlugin(Star):
             elif hasattr(req, "prompt") and isinstance(req.prompt, str):
                 req.prompt = f"{req.prompt}\n\n{dynamic_block}"
 
+        self._log_llm_request_snapshot(scope_key, req, dyn_chars=len(dynamic_block))
+
+    def _log_llm_request_snapshot(
+        self,
+        scope_key: str,
+        req: ProviderRequest,
+        *,
+        dyn_chars: int = 0,
+    ) -> None:
+        """打印每轮输入摘要及 system_prompt / 历史头部哈希，便于定位缓存未命中原因。"""
+        try:
+            sys_prompt = str(getattr(req, "system_prompt", "") or "")
+            sys_hash = hashlib.sha256(sys_prompt.encode("utf-8")).hexdigest()[:8]
+
+            contexts = req.contexts if isinstance(getattr(req, "contexts", None), list) else []
+            ctx_head_raw = json.dumps(contexts[:2], ensure_ascii=False, default=str)
+            ctx_head_hash = hashlib.sha256(ctx_head_raw.encode("utf-8")).hexdigest()[:8]
+
+            user_prompt = str(getattr(req, "prompt", "") or "").replace("\n", " ").strip()
+            user_preview = user_prompt[:120] + ("..." if len(user_prompt) > 120 else "")
+
+            prev = self._last_prefix_fp.get(scope_key)
+            if prev is None:
+                sys_state = "首次"
+                ctx_state = "首次"
+            else:
+                sys_state = "稳定" if sys_hash == prev[0] else "⚠已变化"
+                ctx_state = "稳定" if ctx_head_hash == prev[1] else "⚠已变化"
+
+            logger.info(
+                '[LLM Input] scope=%s | ctx_msgs=%d | sys=%s(%s,%d字) | ctx_head=%s(%s) | dyn=%d字 | user="%s"',
+                scope_key,
+                len(contexts),
+                sys_hash,
+                sys_state,
+                len(sys_prompt),
+                ctx_head_hash,
+                ctx_state,
+                dyn_chars,
+                user_preview,
+            )
+
+            if prev is not None and sys_hash != prev[0]:
+                old_sys = prev[2]
+                diff_pos = 0
+                limit = min(len(old_sys), len(sys_prompt))
+                while diff_pos < limit and old_sys[diff_pos] == sys_prompt[diff_pos]:
+                    diff_pos += 1
+                start = max(0, diff_pos - 20)
+                logger.warning(
+                    "[LLM Input] system_prompt 发生变化(偏移 %d): 旧=%r -> 新=%r",
+                    diff_pos,
+                    old_sys[start : diff_pos + 60],
+                    sys_prompt[start : diff_pos + 60],
+                )
+
+            self._last_prefix_fp[scope_key] = (sys_hash, ctx_head_hash, sys_prompt)
+        except Exception as exc:
+            logger.debug("Log LLM input snapshot skipped: %s", exc)
+
     async def _sync_conversation_history(self, event: AstrMessageEvent, new_contexts: list[Any]) -> None:
         """尽力将块状截断后的上下文同步回 AstrBot 会话管理器，确保下一轮继续命中前缀缓存。"""
         conv_mgr = getattr(self.context, "conversation_manager", None)
@@ -449,13 +515,24 @@ class GroupLitePlugin(Star):
         inp, cached, out = parsed
         cur_rate = (cached / inp * 100.0) if inp > 0 else 0.0
         total_stats = self.llm_cache_tracker.get_stats()
+        extra = ""
+        if cached == 0 and inp > 0:
+            raw = getattr(resp, "raw_completion", None)
+            raw_usage = (
+                getattr(raw, "usage", None)
+                or getattr(raw, "usage_metadata", None)
+                or getattr(resp, "usage", None)
+            )
+            if raw_usage is not None:
+                extra = f" | raw_usage={str(raw_usage)[:220]}"
         logger.info(
-            "[LLM Cache] 本次命中 %d/%d tokens (%.1f%%) | 输出 %d tokens | 累计命中率 %.1f%%",
+            "[LLM Cache] 本次命中 %d/%d tokens (%.1f%%) | 输出 %d tokens | 累计命中率 %.1f%%%s",
             cached,
             inp,
             cur_rate,
             out,
             total_stats["total_hit_rate_pct"],
+            extra,
         )
 
     # -------------------- LLM Tools（精简固定集合，防缓存抖动） --------------------
