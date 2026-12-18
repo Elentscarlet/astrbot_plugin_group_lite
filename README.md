@@ -11,7 +11,7 @@
    - 按 `group_id` 隔离：群公共记忆 + 成员画像 + 纯内存旁听环形缓冲。
    - 默认零额外依赖：`成员画像` + `近期摘要` + `SQLite FTS5 (trigram)`；可选开启 Embedding 向量混合检索（向量以 `BLOB` 存同库，超时自动降级回 FTS5）。
 3. **多模态能力（适配本地 Tailscale 节点）**
-   - **识图**：在 WebUI 直接手动点选 AstrBot 已配置的视觉模型；支持 `on_trigger`（按需）与 `silent_all`（全量静默）两种模式切换；内置 `SHA-256` 本地图片去重缓存。
+   - **识图**：直接复用 AstrBot「配置文件 → 高级 → 通用设置 → 图片转述模型」（`default_image_caption_provider_id`）及提示词，无需重复配置；支持 `on_trigger`（按需）与 `silent_all`（全量静默）两种模式切换；内置 `SHA-256` 本地图片去重缓存。
    - **生图（T2I）**：支持 Tailscale 本地 **ComfyUI**（自定义 API Workflow JSON 模板）与 **OpenAI 兼容接口**；内置并发队列与离线优雅降级。
    - **生语音（TTS）**：可插拔 `BaseTTSAdapter`，预置 `OpenAITTSAdapter` 与 `GenericHTTPTTSAdapter`（JSON 模板），方便后续无缝接入 GPT-SoVITS / Fish-Speech / CosyVoice 等本地服务。
 
@@ -19,9 +19,9 @@
 
 1. 将本目录复制到 AstrBot 的 `data/plugins/astrbot_plugin_group_lite` 下并重启/重载插件。
 2. **重要**：在 AstrBot 主设置中，将原生上下文轮数上限调大（例如设为 `60`），把实际截断控制权交给本插件的 `cache_control.max_turns`（默认 `30`），避免 AstrBot 原生逐条滑动截断提前破坏前缀缓存。
-3. 在 WebUI 插件配置中：
-   - `vision.provider_id`：下拉点选已配置的视觉模型。
-   - `memory.summary_provider_id`：下拉点选便宜快速的模型用于后台异步记忆提炼。
+3. 在 WebUI 中完成基础配置：
+   - **识图模型**：直接在 AstrBot 主设置「配置文件 → 高级 → 通用设置 → 图片转述模型」中选择即可，本插件自动复用。
+   - `memory.summary_provider_id`：在插件配置中下拉点选便宜快速的模型用于后台异步记忆提炼。
    - `t2i.comfyui_base_url`：填写你的 Tailscale 内网地址（如 `http://100.x.x.x:8188`），并按需替换 `templates/comfyui_default.json` 为你从 ComfyUI 导出的 API 格式工作流（用 `{{prompt}}`、`{{negative_prompt}}`、`{{seed}}`、`{{width}}`、`{{height}}` 作为占位符）。
 
 ## 常用指令

@@ -87,16 +87,11 @@ class GroupLitePlugin(Star):
             embedding_client=self.embedding_client,
         )
 
-        # 识图服务
+        # 识图服务（直接复用 AstrBot 全局配置的“图片转述模型”与提示词）
         self.vision_mode: str = str(self._vis_cfg.get("mode", "on_trigger"))
         self.vision = VisionService(
             db=self.db,
-            prompt=str(
-                self._vis_cfg.get(
-                    "prompt",
-                    "请用简明中文描述这张图片的关键内容、文字或表情包含义，不超过80字。",
-                )
-            ),
+            prompt="请用简明中文描述这张图片的关键内容、文字或表情包含义，不超过80字。",
             cache_max_items=int(self._vis_cfg.get("cache_max_items", 2000)),
             timeout=float(self._vis_cfg.get("timeout", 20.0)),
         )
@@ -205,6 +200,55 @@ class GroupLitePlugin(Star):
                 return self.context.get_using_provider()
         return None
 
+    def _get_astrbot_config(self, event: AstrMessageEvent | None = None) -> dict[str, Any]:
+        """读取 AstrBot 全局/当前会话配置（兼容不同版本 get_config 签名）。"""
+        get_cfg = getattr(self.context, "get_config", None)
+        if not callable(get_cfg):
+            return {}
+        try:
+            if event is not None and hasattr(event, "unified_msg_origin"):
+                cfg = get_cfg(umo=event.unified_msg_origin)
+            else:
+                cfg = get_cfg()
+            return dict(cfg) if cfg else {}
+        except TypeError:
+            try:
+                cfg = get_cfg()
+                return dict(cfg) if cfg else {}
+            except Exception:
+                return {}
+        except Exception:
+            return {}
+
+    def _resolve_image_caption_provider(self, event: AstrMessageEvent | None = None) -> tuple[Any, str | None]:
+        """直接复用 AstrBot「配置文件 -> 高级 -> 通用设置 -> 图片转述模型」配置。"""
+        cfg = self._get_astrbot_config(event)
+        prov_settings = cfg.get("provider_settings") or {}
+        ltm_settings = cfg.get("provider_ltm_settings") or {}
+
+        caption_pid = str(
+            prov_settings.get("default_image_caption_provider_id")
+            or ltm_settings.get("image_caption_provider_id")
+            or cfg.get("image_caption_provider_id")
+            or ""
+        ).strip()
+
+        caption_prompt = str(
+            prov_settings.get("image_caption_prompt")
+            or ltm_settings.get("image_caption_prompt")
+            or ""
+        ).strip() or None
+
+        if not caption_pid:
+            return (None, caption_prompt)
+
+        provider = (
+            self.context.get_provider_by_id(caption_pid)
+            if hasattr(self.context, "get_provider_by_id")
+            else None
+        )
+        return (provider, caption_prompt)
+
     @staticmethod
     def _extract_image_refs(event: AstrMessageEvent) -> list[str]:
         refs: list[str] = []
@@ -268,10 +312,12 @@ class GroupLitePlugin(Star):
                 and self._vis_cfg.get("enabled", True)
                 and self.vision_mode == "silent_all"
             ):
-                vision_provider = self._get_provider(str(self._vis_cfg.get("provider_id", "")), event)
+                vision_provider, caption_prompt = self._resolve_image_caption_provider(event)
                 if vision_provider is not None:
                     async def _fill_vision_notes() -> None:
-                        notes = await self.vision.describe_many(image_refs, vision_provider)
+                        notes = await self.vision.describe_many(
+                            image_refs, vision_provider, prompt_override=caption_prompt
+                        )
                         if notes:
                             buf_msg.image_notes.extend(notes)
 
@@ -314,14 +360,16 @@ class GroupLitePlugin(Star):
                             self.summarizer.summarize_lines(group_id, lines, sum_provider)
                         )
 
-        # 2. 按需识图（仅在 on_trigger 模式下针对本轮图片做识图；原图不长期污染主历史）
+        # 2. 按需识图（复用 AstrBot 图片转述模型，原图不长期污染主历史）
         image_notes: list[str] = []
         if self._vis_cfg.get("enabled", True):
             image_refs = self._extract_image_refs(event)
             if image_refs:
-                vision_provider = self._get_provider(str(self._vis_cfg.get("provider_id", "")), event)
+                vision_provider, caption_prompt = self._resolve_image_caption_provider(event)
                 if vision_provider is not None:
-                    image_notes = await self.vision.describe_many(image_refs, vision_provider)
+                    image_notes = await self.vision.describe_many(
+                        image_refs, vision_provider, prompt_override=caption_prompt
+                    )
 
         # 3. 组装动态尾块（当前时间 + 识图文本 + 发言人画像 + 群记忆 + 近期旁听）
         current_time_str = (

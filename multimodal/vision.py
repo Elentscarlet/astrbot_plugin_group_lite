@@ -57,8 +57,10 @@ class VisionService:
 
         return hashlib.sha256(ref.encode("utf-8", errors="ignore")).hexdigest()
 
-    async def describe_image(self, image_ref: str, provider: Any) -> str | None:
-        """识别单张图片：先查本地哈希缓存，未命中再调用 AstrBot 视觉 Provider。"""
+    async def describe_image(
+        self, image_ref: str, provider: Any, prompt_override: str | None = None
+    ) -> str | None:
+        """识别单张图片：先查本地哈希缓存，未命中再调用 AstrBot 图片转述 Provider。"""
         if not image_ref or provider is None:
             return None
 
@@ -70,10 +72,11 @@ class VisionService:
                 return cached
 
         self.cache_misses += 1
+        actual_prompt = (prompt_override or self.prompt).strip()
         try:
             resp = await asyncio.wait_for(
                 provider.text_chat(
-                    prompt=self.prompt,
+                    prompt=actual_prompt,
                     image_urls=[image_ref],
                     system_prompt="你是简洁的图片描述助手，只输出简短客观的中文描述。",
                 ),
@@ -89,10 +92,19 @@ class VisionService:
             logger.warning("Vision describe failed for %s: %s", image_ref[:60], exc)
         return None
 
-    async def describe_many(self, image_refs: list[str], provider: Any, max_images: int = 3) -> list[str]:
+    async def describe_many(
+        self,
+        image_refs: list[str],
+        provider: Any,
+        max_images: int = 3,
+        prompt_override: str | None = None,
+    ) -> list[str]:
         if not image_refs or provider is None:
             return []
-        tasks = [self.describe_image(ref, provider) for ref in image_refs[:max_images]]
+        tasks = [
+            self.describe_image(ref, provider, prompt_override=prompt_override)
+            for ref in image_refs[:max_images]
+        ]
         results = await asyncio.gather(*tasks, return_exceptions=True)
         notes: list[str] = []
         for item in results:

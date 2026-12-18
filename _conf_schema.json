@@ -114,19 +114,13 @@
     }
   },
   "vision": {
-    "description": "识图设置（复用 AstrBot 现有模型）",
+    "description": "识图设置（直接复用 AstrBot 配置文件-高级-通用设置-图片转述模型）",
     "type": "object",
     "items": {
       "enabled": {
-        "description": "启用群聊识图能力",
+        "description": "启用群聊识图增强（本地图片哈希去重 + 旁听/按需模式切换）",
         "type": "bool",
         "default": true
-      },
-      "provider_id": {
-        "description": "手动点选 AstrBot 已配置的视觉模型",
-        "type": "string",
-        "default": "",
-        "_special": "select_provider"
       },
       "mode": {
         "description": "识图触发模式",
@@ -137,11 +131,6 @@
           "silent_all"
         ],
         "hint": "on_trigger: 仅触发机器人/引用图片时识图(省钱)；silent_all: 群内发图自动后台识图并进旁听缓冲"
-      },
-      "prompt": {
-        "description": "识图提示词（建议简短以节省 Token）",
-        "type": "string",
-        "default": "请用简明中文描述这张图片的关键内容、文字或表情包含义，不超过80字。"
       },
       "cache_max_items": {
         "description": "本地图片哈希去重缓存最大条目数",
