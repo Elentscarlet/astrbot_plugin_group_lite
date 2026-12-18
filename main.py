@@ -128,7 +128,7 @@ class GroupLitePlugin(Star):
         self._t2i_calls: int = 0
         self._tts_calls: int = 0
         self.llm_cache_tracker = LLMCacheTracker()
-        self._last_prefix_fp: dict[str, tuple[str, str, str]] = {}
+        self._last_prefix_fp: dict[str, tuple[str, list[str], str]] = {}
 
     # -------------------- 初始化辅助 --------------------
 
@@ -447,22 +447,35 @@ class GroupLitePlugin(Star):
             sys_hash = hashlib.sha256(sys_prompt.encode("utf-8")).hexdigest()[:8]
 
             contexts = req.contexts if isinstance(getattr(req, "contexts", None), list) else []
-            ctx_head_raw = json.dumps(contexts[:2], ensure_ascii=False, default=str)
-            ctx_head_hash = hashlib.sha256(ctx_head_raw.encode("utf-8")).hexdigest()[:8]
+            ctx_hashes = [
+                hashlib.sha256(json.dumps(m, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()[:8]
+                for m in contexts
+            ]
+            ctx_head_hash = ctx_hashes[0] if ctx_hashes else "empty"
 
             user_prompt = str(getattr(req, "prompt", "") or "").replace("\n", " ").strip()
             user_preview = user_prompt[:120] + ("..." if len(user_prompt) > 120 else "")
 
             prev = self._last_prefix_fp.get(scope_key)
+            first_diff_idx: int | None = None
             if prev is None:
                 sys_state = "首次"
                 ctx_state = "首次"
             else:
                 sys_state = "稳定" if sys_hash == prev[0] else "⚠已变化"
-                ctx_state = "稳定" if ctx_head_hash == prev[1] else "⚠已变化"
+                old_hashes = prev[1]
+                common_len = min(len(old_hashes), len(ctx_hashes))
+                for idx in range(common_len):
+                    if old_hashes[idx] != ctx_hashes[idx]:
+                        first_diff_idx = idx
+                        break
+                if first_diff_idx is None:
+                    ctx_state = f"前{common_len}条全稳定"
+                else:
+                    ctx_state = f"⚠第{first_diff_idx}条变化"
 
             logger.info(
-                '[LLM Input] scope=%s | ctx_msgs=%d | sys=%s(%s,%d字) | ctx_head=%s(%s) | dyn=%d字 | user="%s"',
+                '[LLM Input] scope=%s | ctx_msgs=%d | sys=%s(%s,%d字) | ctx=%s(%s) | dyn=%d字 | user="%s"',
                 scope_key,
                 len(contexts),
                 sys_hash,
@@ -488,7 +501,15 @@ class GroupLitePlugin(Star):
                     sys_prompt[start : diff_pos + 60],
                 )
 
-            self._last_prefix_fp[scope_key] = (sys_hash, ctx_head_hash, sys_prompt)
+            if first_diff_idx is not None:
+                logger.warning(
+                    "[LLM Input] contexts 第 %d/%d 条发生变化: %s",
+                    first_diff_idx,
+                    len(contexts),
+                    json.dumps(contexts[first_diff_idx], ensure_ascii=False, default=str)[:200],
+                )
+
+            self._last_prefix_fp[scope_key] = (sys_hash, ctx_hashes, sys_prompt)
         except Exception as exc:
             logger.debug("Log LLM input snapshot skipped: %s", exc)
 

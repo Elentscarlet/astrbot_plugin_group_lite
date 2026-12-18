@@ -178,13 +178,17 @@ def extract_llm_usage(resp: Any) -> tuple[int, int, int] | None:
     if raw is not None:
         r_usage = _get_field(raw, "usage")
         if r_usage is not None:
-            # 1) OpenAI / DeepSeek 风格
+            # 1) OpenAI Chat Completions / Responses API / DeepSeek 风格
             prompt_tokens = _to_int(_get_field(r_usage, "prompt_tokens"))
             completion_tokens = _to_int(_get_field(r_usage, "completion_tokens"))
             details = _get_field(r_usage, "prompt_tokens_details")
             cached_from_details = _to_int(_get_field(details, "cached_tokens"))
             ds_hit = _to_int(_get_field(r_usage, "prompt_cache_hit_tokens"))
             ds_miss = _to_int(_get_field(r_usage, "prompt_cache_miss_tokens"))
+
+            # Responses API: input_tokens + input_tokens_details.cached_tokens + output_tokens
+            input_details = _get_field(r_usage, "input_tokens_details")
+            cached_from_input_details = _to_int(_get_field(input_details, "cached_tokens"))
 
             # 2) Anthropic 风格
             anth_input = _to_int(_get_field(r_usage, "input_tokens"))
@@ -196,6 +200,10 @@ def extract_llm_usage(resp: Any) -> tuple[int, int, int] | None:
                 raw_cached = max(cached_from_details, ds_hit)
                 raw_input = prompt_tokens if prompt_tokens > 0 else (ds_hit + ds_miss)
                 raw_output = completion_tokens
+            elif input_details is not None and (anth_input > 0 or cached_from_input_details > 0):
+                raw_cached = cached_from_input_details
+                raw_input = anth_input
+                raw_output = anth_out
             elif anth_input > 0 or anth_cache_read > 0 or anth_cache_create > 0:
                 raw_cached = anth_cache_read
                 raw_input = anth_input + anth_cache_read + anth_cache_create
