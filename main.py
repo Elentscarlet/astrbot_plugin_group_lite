@@ -305,9 +305,7 @@ class GroupLitePlugin(Star):
     async def on_group_message(self, event: AstrMessageEvent) -> None:
         """静默旁听群消息：写入内存环形队列；silent_all 模式下后台识图；达阈值时后台提炼记忆。"""
         group_id = self._get_group_id(event)
-        scope_key = group_id or str(getattr(event, "unified_msg_origin", "global"))
         if not self._is_group_enabled(group_id):
-            self._log_llm_request_snapshot(scope_key, req, dyn_chars=0)
             return
 
         text = self._extract_plain_text(event)
