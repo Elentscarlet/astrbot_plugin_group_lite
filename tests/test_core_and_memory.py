@@ -1,0 +1,149 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+# 确保可以以包名导入 astrbot_plugin_group_lite
+WORKSPACE_ROOT = Path(__file__).resolve().parents[2]
+if str(WORKSPACE_ROOT) not in sys.path:
+    sys.path.insert(0, str(WORKSPACE_ROOT))
+
+from astrbot_plugin_group_lite.core.buffer import GroupMessageBuffer
+from astrbot_plugin_group_lite.core.context_manager import ChunkContextManager
+from astrbot_plugin_group_lite.core.limiter import RateLimiter
+from astrbot_plugin_group_lite.memory.db import MemoryDB
+from astrbot_plugin_group_lite.memory.retriever import MemoryRetriever
+from astrbot_plugin_group_lite.memory.summarizer import MemorySummarizer
+from astrbot_plugin_group_lite.multimodal.t2i.comfyui import ComfyUIAdapter
+from astrbot_plugin_group_lite.multimodal.tts.generic_http import GenericHTTPTTSAdapter
+
+
+class TestChunkContextManager(unittest.TestCase):
+    def test_chunk_eviction_preserves_prefix_and_system(self) -> None:
+        mgr = ChunkContextManager(max_turns=6, evict_chunk=2)
+        contexts = [{"role": "system", "content": "static persona"}]
+        for i in range(5):
+            contexts.append({"role": "user", "content": f"u{i}"})
+            contexts.append({"role": "assistant", "content": f"a{i}"})
+
+        # 未满 6 轮：原地完全不变（锁定前缀缓存）
+        res1 = mgr.process_contexts(contexts)
+        self.assertFalse(res1.evicted)
+        self.assertEqual(len(contexts), 11)
+
+        # 第 6 轮进来（包含 tool 调用链）：一次性裁掉最旧 2 轮，保留 system 且新首条是 user
+        contexts.append({"role": "user", "content": "u5"})
+        contexts.append({"role": "assistant", "content": "", "tool_calls": [{"id": "1"}]})
+        contexts.append({"role": "tool", "content": "ok"})
+        contexts.append({"role": "assistant", "content": "a5"})
+
+        res2 = mgr.process_contexts(contexts)
+        self.assertTrue(res2.evicted)
+        self.assertEqual(res2.evicted_turns, 2)
+        self.assertEqual(contexts[0]["role"], "system")
+        self.assertEqual(contexts[1]["role"], "user")
+        self.assertEqual(contexts[1]["content"], "u2")
+        self.assertEqual(len(res2.evicted_messages), 4)  # u0, a0, u1, a1
+
+
+class TestMemoryAndBuffer(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db = MemoryDB(Path(self._tmp.name) / "test.db")
+
+    def tearDown(self) -> None:
+        self.db.close()
+        self._tmp.cleanup()
+
+    def test_memory_fts_vector_profile_and_image_cache(self) -> None:
+        m1 = self.db.add_memory("g1", "群友约定周六晚上一起吃重辣火锅", tags="火锅 聚餐", importance=4, embedding=[1.0, 0.0, 0.0])
+        m2 = self.db.add_memory("g1", "群主买了新的 RTX 5090 显卡跑本地 ComfyUI", tags="显卡 ComfyUI", importance=5, embedding=[0.0, 1.0, 0.0])
+        self.db.add_memory("g2", "其他群的无关记忆", tags="隔离", importance=3)
+        self.assertGreater(m1, 0)
+        self.assertGreater(m2, 0)
+
+        # 关键词搜索（隔离 g2）
+        hits = self.db.search_fts("g1", "周六火锅")
+        self.assertTrue(any("火锅" in h.content for h in hits))
+        self.assertFalse(any(h.group_id == "g2" for h in hits))
+
+        # 向量搜索（BLOB 余弦相似度）
+        vec_hits = self.db.search_vector("g1", [0.05, 0.99, 0.0], limit=2)
+        self.assertEqual(vec_hits[0][0].id, m2)
+
+        # 画像与图片去重缓存
+        self.db.upsert_member_profile("g1", "u1", "小明", "喜欢吃辣，经常打游戏")
+        prof = self.db.get_member_profile("g1", "u1")
+        self.assertIsNotNone(prof)
+        self.assertIn("吃辣", prof.profile_text)
+
+        self.db.set_image_cache("hash_abc", "一只戴墨镜的橘猫表情包")
+        self.assertEqual(self.db.get_image_cache("hash_abc"), "一只戴墨镜的橘猫表情包")
+
+        # 召回并格式化动态块
+        retriever = MemoryRetriever(self.db, top_k=3, max_chars=500)
+        block = asyncio.run(
+            retriever.build_injection_block(
+                group_id="g1",
+                user_id="u1",
+                query="晚上吃火锅吗",
+                recent_buffer_lines=["[16:00] 小明(u1): 饿了"],
+                image_notes=["火锅照片"],
+                current_time_str="2026-12-18 16:30",
+            )
+        )
+        self.assertIn("<group_dynamic_context>", block)
+        self.assertIn("小明", block)
+        self.assertIn("火锅", block)
+        self.assertIn("火锅照片", block)
+
+    def test_buffer_and_limiter(self) -> None:
+        buf = GroupMessageBuffer(max_size=5)
+        for i in range(7):
+            buf.push("g1", f"u{i}", f"nick{i}", f"msg{i}")
+        recent = buf.get_recent("g1", 3)
+        self.assertEqual(len(recent), 3)
+        self.assertIn("msg6", recent[-1].format_line())
+        batch = buf.pop_unsummarized_batch("g1")
+        self.assertEqual(len(batch), 5)
+        self.assertEqual(buf.get_unsummarized_count("g1"), 0)
+
+        limiter = RateLimiter(max_concurrency=1, user_cooldown_sec=10)
+        self.assertEqual(limiter.check_cooldown("u1"), 0.0)
+        limiter.mark_used("u1")
+        self.assertGreater(limiter.check_cooldown("u1"), 0.0)
+
+    def test_summarizer_json_parse(self) -> None:
+        raw = '```json\n{"memories": [{"content": "群里定好周五开黑", "tags": "开黑", "importance": 4}], "profiles": []}\n```'
+        parsed = MemorySummarizer._parse_json_payload(raw)
+        self.assertEqual(len(parsed["memories"]), 1)
+
+
+class TestMultimodalTemplates(unittest.TestCase):
+    def test_comfyui_template_replacement(self) -> None:
+        wf_path = Path(__file__).resolve().parents[1] / "templates" / "comfyui_default.json"
+        adapter = ComfyUIAdapter("http://100.64.0.1:8188", wf_path, default_negative="bad")
+        wf = adapter._load_workflow("a cute cat", "", 768, 512, 42)
+        self.assertEqual(wf["3"]["inputs"]["seed"], 42)
+        self.assertEqual(wf["5"]["inputs"]["width"], 768)
+        self.assertEqual(wf["5"]["inputs"]["height"], 512)
+        self.assertEqual(wf["6"]["inputs"]["text"], "a cute cat")
+        self.assertEqual(wf["7"]["inputs"]["text"], "bad")
+
+    def test_generic_tts_json_escaping(self) -> None:
+        adapter = GenericHTTPTTSAdapter(
+            endpoint="http://100.64.0.1:9880/tts",
+            body_template='{"text": "{{text}}", "speaker": "{{voice}}"}',
+        )
+        body = adapter._build_body('她说："你好\n世界"', "girl_01")
+        dumped = json.dumps(body, ensure_ascii=False)
+        self.assertIn("girl_01", dumped)
+        self.assertEqual(body["text"], '她说："你好\n世界"')
+
+
+if __name__ == "__main__":
+    unittest.main()

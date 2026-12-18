@@ -1,0 +1,625 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from astrbot.api import AstrBotConfig
+from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.message_components import Image, Plain, Record
+from astrbot.api.provider import ProviderRequest
+from astrbot.api.star import Context, Star, StarTools, register
+
+try:
+    from astrbot.core.agent.message import TextPart
+except ImportError:  # 兼容旧版 AstrBot
+    TextPart = None
+
+from .core import ChunkContextManager, GroupMessageBuffer, RateLimiter
+from .memory import EmbeddingClient, MemoryDB, MemoryRetriever, MemorySummarizer
+from .multimodal import VisionService
+from .multimodal.t2i import (
+    BaseT2IAdapter,
+    ComfyUIAdapter,
+    OpenAIImageAdapter,
+    ServiceOfflineError,
+)
+from .multimodal.tts import BaseTTSAdapter, GenericHTTPTTSAdapter, OpenAITTSAdapter
+
+logger = logging.getLogger("astrbot_plugin_group_lite")
+
+
+@register(
+    "astrbot_plugin_group_lite",
+    "Custom",
+    "群聊轻量高缓存命中率插件：块状截断 + SQLite群记忆 + 识图/生图(ComfyUI&OpenAI)/生语音(可插拔)",
+    "0.1.0",
+)
+class GroupLitePlugin(Star):
+    def __init__(self, context: Context, config: AstrBotConfig | None = None) -> None:
+        super().__init__(context)
+        self.config: dict[str, Any] = dict(config) if config else {}
+        self.plugin_dir = Path(__file__).resolve().parent
+        self.data_dir = Path(StarTools.get_data_dir("astrbot_plugin_group_lite"))
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.tmp_media_dir = self.data_dir / "tmp_media"
+        self.tmp_media_dir.mkdir(parents=True, exist_ok=True)
+
+        # 读取各子配置节
+        self._scope_cfg = self.config.get("group_scope") or {}
+        self._cache_cfg = self.config.get("cache_control") or {}
+        self._mem_cfg = self.config.get("memory") or {}
+        self._vis_cfg = self.config.get("vision") or {}
+        self._t2i_cfg = self.config.get("t2i") or {}
+        self._tts_cfg = self.config.get("tts") or {}
+
+        # 初始化 SQLite 存储与核心模块
+        self.db = MemoryDB(self.data_dir / "group_lite.db")
+        self.ctx_manager = ChunkContextManager(
+            max_turns=int(self._cache_cfg.get("max_turns", 30)),
+            evict_chunk=int(self._cache_cfg.get("evict_chunk", 10)),
+        )
+        self.buffer = GroupMessageBuffer(
+            max_size=int(self._mem_cfg.get("buffer_size", 20))
+        )
+
+        # 可选 Embedding 客户端（默认关闭，保持零额外网络依赖）
+        self.embedding_client: EmbeddingClient | None = None
+        if self._mem_cfg.get("enable_embedding", False):
+            self.embedding_client = EmbeddingClient(
+                api_base=str(self._mem_cfg.get("embedding_api_base", "")),
+                api_key=str(self._mem_cfg.get("embedding_api_key", "")),
+                model=str(self._mem_cfg.get("embedding_model", "bge-m3")),
+                timeout=float(self._mem_cfg.get("embedding_timeout", 1.5)),
+            )
+
+        self.retriever = MemoryRetriever(
+            db=self.db,
+            embedding_client=self.embedding_client,
+            top_k=int(self._mem_cfg.get("recall_top_k", 5)),
+            max_chars=int(self._mem_cfg.get("max_memory_chars", 600)),
+        )
+        self.summarizer = MemorySummarizer(
+            db=self.db,
+            embedding_client=self.embedding_client,
+        )
+
+        # 识图服务
+        self.vision_mode: str = str(self._vis_cfg.get("mode", "on_trigger"))
+        self.vision = VisionService(
+            db=self.db,
+            prompt=str(
+                self._vis_cfg.get(
+                    "prompt",
+                    "请用简明中文描述这张图片的关键内容、文字或表情包含义，不超过80字。",
+                )
+            ),
+            cache_max_items=int(self._vis_cfg.get("cache_max_items", 2000)),
+            timeout=float(self._vis_cfg.get("timeout", 20.0)),
+        )
+
+        # 生图与生语音限流器 + 适配器
+        self.t2i_limiter = RateLimiter(
+            max_concurrency=int(self._t2i_cfg.get("max_concurrency", 1)),
+            user_cooldown_sec=int(self._t2i_cfg.get("user_cooldown_sec", 30)),
+        )
+        self.tts_limiter = RateLimiter(
+            max_concurrency=int(self._tts_cfg.get("max_concurrency", 1)),
+            user_cooldown_sec=int(self._tts_cfg.get("user_cooldown_sec", 15)),
+        )
+        self.t2i_adapter: BaseT2IAdapter = self._build_t2i_adapter()
+        self.tts_adapter: BaseTTSAdapter = self._build_tts_adapter()
+
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._t2i_calls: int = 0
+        self._tts_calls: int = 0
+
+    # -------------------- 初始化辅助 --------------------
+
+    def _build_t2i_adapter(self) -> BaseT2IAdapter:
+        backend = str(self._t2i_cfg.get("backend", "comfyui")).lower()
+        connect_timeout = float(self._t2i_cfg.get("connect_timeout", 4.0))
+        if backend == "openai":
+            return OpenAIImageAdapter(
+                base_url=str(self._t2i_cfg.get("openai_base_url", "https://api.openai.com/v1")),
+                api_key=str(self._t2i_cfg.get("openai_api_key", "")),
+                model=str(self._t2i_cfg.get("openai_model", "gpt-image-1")),
+                default_size=str(self._t2i_cfg.get("openai_size", "1024x1024")),
+                connect_timeout=connect_timeout,
+            )
+
+        wf_custom = str(self._t2i_cfg.get("comfyui_workflow_path", "")).strip()
+        wf_path = Path(wf_custom) if wf_custom else (self.plugin_dir / "templates" / "comfyui_default.json")
+        return ComfyUIAdapter(
+            base_url=str(self._t2i_cfg.get("comfyui_base_url", "http://127.0.0.1:8188")),
+            workflow_path=wf_path,
+            default_negative=str(self._t2i_cfg.get("comfyui_default_negative", "")),
+            connect_timeout=connect_timeout,
+            poll_timeout=float(self._t2i_cfg.get("comfyui_poll_timeout", 120.0)),
+        )
+
+    def _build_tts_adapter(self) -> BaseTTSAdapter:
+        backend = str(self._tts_cfg.get("backend", "openai")).lower()
+        timeout = float(self._tts_cfg.get("timeout", 30.0))
+        if backend == "generic_http":
+            return GenericHTTPTTSAdapter(
+                endpoint=str(self._tts_cfg.get("generic_endpoint", "")),
+                body_template=str(
+                    self._tts_cfg.get(
+                        "generic_body_template",
+                        '{"text": "{{text}}", "voice": "{{voice}}"}',
+                    )
+                ),
+                api_key=str(self._tts_cfg.get("api_key", "")),
+                default_voice=str(self._tts_cfg.get("voice", "default")),
+                default_ext=str(self._tts_cfg.get("response_format", "wav")),
+                timeout=timeout,
+            )
+
+        return OpenAITTSAdapter(
+            base_url=str(self._tts_cfg.get("base_url", "http://127.0.0.1:8080/v1")),
+            api_key=str(self._tts_cfg.get("api_key", "")),
+            model=str(self._tts_cfg.get("model", "tts-1")),
+            default_voice=str(self._tts_cfg.get("voice", "alloy")),
+            response_format=str(self._tts_cfg.get("response_format", "mp3")),
+            timeout=timeout,
+        )
+
+    def _spawn_bg(self, coro: Any) -> None:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    # -------------------- 群聊信息与 Provider 获取 --------------------
+
+    def _get_group_id(self, event: AstrMessageEvent) -> str:
+        gid = ""
+        if hasattr(event, "get_group_id"):
+            gid = str(event.get_group_id() or "")
+        return gid.strip()
+
+    def _is_group_enabled(self, group_id: str) -> bool:
+        if not group_id:
+            return False
+        disabled = {str(g) for g in (self._scope_cfg.get("disabled_groups") or [])}
+        if group_id in disabled:
+            return False
+        enabled = {str(g) for g in (self._scope_cfg.get("enabled_groups") or [])}
+        if enabled and group_id not in enabled:
+            return False
+        return True
+
+    def _get_provider(self, provider_id: str, event: AstrMessageEvent | None = None) -> Any:
+        pid = (provider_id or "").strip()
+        if pid and hasattr(self.context, "get_provider_by_id"):
+            prov = self.context.get_provider_by_id(pid)
+            if prov is not None:
+                return prov
+        if event is not None and hasattr(self.context, "get_using_provider"):
+            try:
+                return self.context.get_using_provider(event.unified_msg_origin)
+            except TypeError:
+                return self.context.get_using_provider()
+        return None
+
+    @staticmethod
+    def _extract_image_refs(event: AstrMessageEvent) -> list[str]:
+        refs: list[str] = []
+        messages = event.get_messages() if hasattr(event, "get_messages") else []
+        for comp in messages:
+            if isinstance(comp, Image):
+                ref = getattr(comp, "url", None) or getattr(comp, "file", None)
+                if ref:
+                    refs.append(str(ref))
+        return refs
+
+    @staticmethod
+    def _extract_plain_text(event: AstrMessageEvent) -> str:
+        if hasattr(event, "message_str") and event.message_str:
+            return str(event.message_str).strip()
+        parts: list[str] = []
+        messages = event.get_messages() if hasattr(event, "get_messages") else []
+        for comp in messages:
+            if isinstance(comp, Plain) and getattr(comp, "text", None):
+                parts.append(str(comp.text))
+        return " ".join(parts).strip()
+
+    def _save_tmp_media(self, data: bytes, prefix: str, ext: str) -> Path:
+        # 清理过多的旧临时文件（保留最近 60 个）
+        existing = sorted(self.tmp_media_dir.glob("*"), key=lambda p: p.stat().st_mtime)
+        if len(existing) > 60:
+            for old in existing[:-60]:
+                old.unlink(missing_ok=True)
+        path = self.tmp_media_dir / f"{prefix}_{uuid.uuid4().hex[:12]}.{ext.lstrip('.')}"
+        path.write_bytes(data)
+        return path
+
+    # -------------------- 群消息旁听监听 --------------------
+
+    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
+    async def on_group_message(self, event: AstrMessageEvent) -> None:
+        """静默旁听群消息：写入内存环形队列；silent_all 模式下后台识图；达阈值时后台提炼记忆。"""
+        group_id = self._get_group_id(event)
+        if not self._is_group_enabled(group_id):
+            return
+
+        text = self._extract_plain_text(event)
+        image_refs = self._extract_image_refs(event)
+        if not text and not image_refs:
+            return
+
+        user_id = str(event.get_sender_id() if hasattr(event, "get_sender_id") else "")
+        nickname = str(event.get_sender_name() if hasattr(event, "get_sender_name") else user_id)
+
+        if self._mem_cfg.get("enabled", True):
+            buf_msg = self.buffer.push(
+                group_id=group_id,
+                user_id=user_id,
+                nickname=nickname,
+                content=text,
+            )
+
+            # 全量静默识图模式：异步识图后回填到旁听消息条目中，绝不阻塞消息流
+            if (
+                image_refs
+                and self._vis_cfg.get("enabled", True)
+                and self.vision_mode == "silent_all"
+            ):
+                vision_provider = self._get_provider(str(self._vis_cfg.get("provider_id", "")), event)
+                if vision_provider is not None:
+                    async def _fill_vision_notes() -> None:
+                        notes = await self.vision.describe_many(image_refs, vision_provider)
+                        if notes:
+                            buf_msg.image_notes.extend(notes)
+
+                    self._spawn_bg(_fill_vision_notes())
+
+            # 旁听累计达阈值，后台异步提炼记忆
+            threshold = int(self._mem_cfg.get("auto_summarize_threshold", 40))
+            if threshold > 0 and self.buffer.get_unsummarized_count(group_id) >= threshold:
+                batch = self.buffer.pop_unsummarized_batch(group_id)
+                lines = [m.format_line() for m in batch]
+                sum_provider = self._get_provider(
+                    str(self._mem_cfg.get("summary_provider_id", "")), event
+                )
+                if lines and sum_provider is not None:
+                    self._spawn_bg(self.summarizer.summarize_lines(group_id, lines, sum_provider))
+
+    # -------------------- 核心 LLM 请求钩子（缓存优先） --------------------
+
+    @filter.on_llm_request()
+    async def on_llm_request(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
+        """接管块状上下文截断 + 后置注入动态记忆/旁听/识图，严格保护 system_prompt 静态前缀。"""
+        group_id = self._get_group_id(event)
+        if not self._is_group_enabled(group_id):
+            return
+
+        # 1. 块状上下文淘汰（核心提缓存手段）
+        if self._cache_cfg.get("enable_chunk_eviction", True) and isinstance(req.contexts, list):
+            evict_res = self.ctx_manager.process_contexts(req.contexts)
+            if evict_res.evicted:
+                # 同步尽力回写 AstrBot 会话存储，保证后续轮次前缀保持稳定
+                self._spawn_bg(self._sync_conversation_history(event, list(req.contexts)))
+                # 淘汰的旧对话块后台异步提炼为群记忆
+                if self._mem_cfg.get("enabled", True) and evict_res.evicted_messages:
+                    lines = [f"{m['role']}: {m['content']}" for m in evict_res.evicted_messages]
+                    sum_provider = self._get_provider(
+                        str(self._mem_cfg.get("summary_provider_id", "")), event
+                    )
+                    if sum_provider is not None:
+                        self._spawn_bg(
+                            self.summarizer.summarize_lines(group_id, lines, sum_provider)
+                        )
+
+        # 2. 按需识图（仅在 on_trigger 模式下针对本轮图片做识图；原图不长期污染主历史）
+        image_notes: list[str] = []
+        if self._vis_cfg.get("enabled", True):
+            image_refs = self._extract_image_refs(event)
+            if image_refs:
+                vision_provider = self._get_provider(str(self._vis_cfg.get("provider_id", "")), event)
+                if vision_provider is not None:
+                    image_notes = await self.vision.describe_many(image_refs, vision_provider)
+
+        # 3. 组装动态尾块（当前时间 + 识图文本 + 发言人画像 + 群记忆 + 近期旁听）
+        current_time_str = (
+            time.strftime("%Y-%m-%d %H:%M (%a)", time.localtime())
+            if self._cache_cfg.get("inject_current_time", True)
+            else None
+        )
+
+        dynamic_block = ""
+        if self._mem_cfg.get("enabled", True):
+            user_id = str(event.get_sender_id() if hasattr(event, "get_sender_id") else "")
+            query = self._extract_plain_text(event)
+            inject_buf_cnt = int(self._mem_cfg.get("inject_buffer_count", 8))
+            recent_lines = [m.format_line() for m in self.buffer.get_recent(group_id, inject_buf_cnt)]
+            dynamic_block = await self.retriever.build_injection_block(
+                group_id=group_id,
+                user_id=user_id,
+                query=query,
+                recent_buffer_lines=recent_lines,
+                image_notes=image_notes,
+                current_time_str=current_time_str,
+            )
+        elif image_notes or current_time_str:
+            parts = []
+            if current_time_str:
+                parts.append(f"当前时间: {current_time_str}")
+            if image_notes:
+                parts.append("本轮图片识别:\n" + "\n".join(f"- {n}" for n in image_notes))
+            dynamic_block = "<group_dynamic_context>\n" + "\n\n".join(parts) + "\n</group_dynamic_context>"
+
+        # 4. 严格后置注入到 extra_user_content_parts（绝不污染 system_prompt 和历史 contexts）
+        if dynamic_block:
+            if hasattr(req, "extra_user_content_parts") and isinstance(req.extra_user_content_parts, list):
+                if TextPart is not None:
+                    req.extra_user_content_parts.append(TextPart(text=dynamic_block))
+                else:
+                    req.extra_user_content_parts.append({"type": "text", "text": dynamic_block})
+            elif hasattr(req, "prompt") and isinstance(req.prompt, str):
+                req.prompt = f"{req.prompt}\n\n{dynamic_block}"
+
+    async def _sync_conversation_history(self, event: AstrMessageEvent, new_contexts: list[Any]) -> None:
+        """尽力将块状截断后的上下文同步回 AstrBot 会话管理器，确保下一轮继续命中前缀缓存。"""
+        conv_mgr = getattr(self.context, "conversation_manager", None)
+        if conv_mgr is None:
+            return
+        try:
+            umo = event.unified_msg_origin
+            cid = await conv_mgr.get_curr_conversation_id(umo)
+            if cid and hasattr(conv_mgr, "update_conversation"):
+                await conv_mgr.update_conversation(umo, cid, history=new_contexts)
+        except Exception as exc:
+            logger.debug("Optional conversation history sync skipped: %s", exc)
+
+    # -------------------- LLM Tools（精简固定集合，防缓存抖动） --------------------
+
+    @filter.llm_tool(name="generate_group_image")
+    async def tool_generate_image(
+        self,
+        event: AstrMessageEvent,
+        prompt: str,
+        negative_prompt: str = "",
+        width: int = 1024,
+        height: int = 1024,
+    ) -> str:
+        """根据描述生成一张图片并直接发送到当前群聊。当群友明确要求画图、生图、配图时调用。
+
+        Args:
+            prompt (string): 详细的英文或中文画面描述提示词。
+            negative_prompt (string): 可选的负面提示词，描述不想出现的元素。
+            width (number): 图片宽度像素，默认 1024。
+            height (number): 图片高度像素，默认 1024。
+        """
+        if not self._t2i_cfg.get("enabled", True):
+            return "生图功能未启用。"
+        return await self._execute_t2i(event, prompt, negative_prompt, int(width), int(height))
+
+    @filter.llm_tool(name="send_group_voice")
+    async def tool_send_voice(
+        self,
+        event: AstrMessageEvent,
+        text: str,
+        voice: str = "",
+    ) -> str:
+        """将简短文本合成为语音条发送到当前群聊。仅在群友要求发语音、念出来或适合语音回复时调用。
+
+        Args:
+            text (string): 需要朗读的简短纯文本内容（不含表情符号和复杂排版）。
+            voice (string): 可选音色名，留空使用默认音色。
+        """
+        if not self._tts_cfg.get("enabled", False):
+            return "语音功能未启用，请改用文字回复。"
+        return await self._execute_tts(event, text, voice or None)
+
+    @filter.llm_tool(name="search_group_memory")
+    async def tool_search_memory(self, event: AstrMessageEvent, query: str) -> str:
+        """按关键词主动检索当前群聊的历史持久化记忆。当动态上下文中未包含某件久远群事时调用。
+
+        Args:
+            query (string): 需要回忆的关键词、人名或事件描述。
+        """
+        group_id = self._get_group_id(event)
+        if not group_id or not self._mem_cfg.get("enabled", True):
+            return "当前会话未启用群记忆。"
+        records = await self.retriever.recall_records(group_id, query, limit=6)
+        if not records:
+            return "未检索到相关的群历史记忆。"
+        return "\n".join(f"- [{r.id}] {r.content}" for r in records)
+
+    # -------------------- 多模态核心执行（含队列与离线降级） --------------------
+
+    async def _execute_t2i(
+        self,
+        event: AstrMessageEvent,
+        prompt: str,
+        negative_prompt: str = "",
+        width: int = 1024,
+        height: int = 1024,
+    ) -> str:
+        uid = str(event.get_sender_id() if hasattr(event, "get_sender_id") else "anon")
+        remain = self.t2i_limiter.check_cooldown(uid)
+        if remain > 0:
+            return f"画图冷却中，请 {remain:.0f} 秒后再试。"
+
+        self.t2i_limiter.mark_used(uid)
+        async with self.t2i_limiter.semaphore:
+            try:
+                res = await self.t2i_adapter.generate(
+                    prompt=prompt,
+                    negative_prompt=negative_prompt,
+                    width=max(256, min(2048, width)),
+                    height=max(256, min(2048, height)),
+                )
+                img_path = self._save_tmp_media(res.image_bytes, "t2i", res.ext)
+                await event.send(event.chain_result([Image.fromFileSystem(str(img_path))]))
+                self._t2i_calls += 1
+                return "图片已成功生成并发送到群聊。"
+            except ServiceOfflineError as exc:
+                logger.warning("T2I offline: %s", exc)
+                return "本地生图节点当前离线或 Tailscale 未连通，暂时无法画图。"
+            except Exception as exc:
+                logger.error("T2I failed: %s", exc)
+                return f"生图失败：{exc}"
+
+    async def _execute_tts(
+        self,
+        event: AstrMessageEvent,
+        text: str,
+        voice: str | None = None,
+    ) -> str:
+        clean = (text or "").strip()
+        if not clean:
+            return "语音内容为空。"
+        max_len = int(self._tts_cfg.get("max_text_length", 200))
+        if len(clean) > max_len:
+            clean = clean[:max_len]
+
+        uid = str(event.get_sender_id() if hasattr(event, "get_sender_id") else "anon")
+        remain = self.tts_limiter.check_cooldown(uid)
+        if remain > 0:
+            return f"语音合成冷却中，请 {remain:.0f} 秒后再试。"
+
+        self.tts_limiter.mark_used(uid)
+        async with self.tts_limiter.semaphore:
+            try:
+                res = await self.tts_adapter.synthesize(clean, voice=voice)
+                audio_path = self._save_tmp_media(res.audio_bytes, "tts", res.ext)
+                await event.send(event.chain_result([Record.fromFileSystem(str(audio_path))]))
+                self._tts_calls += 1
+                return "语音已成功合成并发送到群聊。"
+            except ServiceOfflineError as exc:
+                logger.warning("TTS offline: %s", exc)
+                return "本地语音节点当前离线或未连通，请改用文字回复。"
+            except Exception as exc:
+                logger.error("TTS failed: %s", exc)
+                return f"语音合成失败：{exc}"
+
+    # -------------------- 群聊与管理指令 --------------------
+
+    @filter.command("draw")
+    async def cmd_draw(self, event: AstrMessageEvent, prompt: str = "") -> Any:
+        """直接调用本地/OpenAI生图：/draw <提示词>"""
+        if not prompt.strip():
+            yield event.plain_result("用法：/draw <画面描述>")
+            return
+        if not self._t2i_cfg.get("enabled", True):
+            yield event.plain_result("生图功能未启用。")
+            return
+        msg = await self._execute_t2i(event, prompt.strip())
+        if "成功" not in msg:
+            yield event.plain_result(msg)
+
+    @filter.command("say")
+    async def cmd_say(self, event: AstrMessageEvent, text: str = "") -> Any:
+        """直接调用本地TTS生语音：/say <文本>"""
+        if not text.strip():
+            yield event.plain_result("用法：/say <要朗读的文本>")
+            return
+        if not self._tts_cfg.get("enabled", False):
+            yield event.plain_result("生语音功能未启用。")
+            return
+        msg = await self._execute_tts(event, text.strip())
+        if "成功" not in msg:
+            yield event.plain_result(msg)
+
+    @filter.command("gl_stats")
+    async def cmd_stats(self, event: AstrMessageEvent) -> Any:
+        """查看缓存稳定率、识图去重命中率与群记忆统计"""
+        gid = self._get_group_id(event)
+        ctx_s = self.ctx_manager.get_stats()
+        vis_s = self.vision.get_stats()
+        db_s = self.db.get_stats(gid or None)
+        report = (
+            "【GroupLite 运行统计】\n"
+            f"- 前缀稳定请求率: {ctx_s['stable_prefix_ratio_pct']}% "
+            f"({ctx_s['stable_prefix_requests']}/{ctx_s['total_requests']}，块淘汰 {ctx_s['total_evictions']} 次)\n"
+            f"- 块状截断参数: max_turns={ctx_s['max_turns']}, evict_chunk={ctx_s['evict_chunk']}\n"
+            f"- 识图模式: {self.vision_mode} | 哈希去重命中率: {vis_s['vision_cache_hit_rate_pct']}% "
+            f"(命中 {vis_s['vision_cache_hits']} / 未命中 {vis_s['vision_cache_misses']})\n"
+            f"- 本群记忆: {db_s['memories']} 条 | 成员画像: {db_s['profiles']} 人 | 图片缓存: {db_s['image_cache']} 条\n"
+            f"- 检索索引: FTS5({db_s['fts_mode']}) + Embedding({'开' if self.embedding_client else '关'})\n"
+            f"- 多模态调用: 生图 {self._t2i_calls} 次 | 生语音 {self._tts_calls} 次"
+        )
+        yield event.plain_result(report)
+
+    @filter.command("gl_mem")
+    async def cmd_mem(self, event: AstrMessageEvent, query: str = "") -> Any:
+        """查看或搜索当前群持久化记忆：/gl_mem [关键词]"""
+        gid = self._get_group_id(event)
+        if not gid:
+            yield event.plain_result("请在群聊中使用此指令。")
+            return
+        if query.strip():
+            records = await self.retriever.recall_records(gid, query.strip(), limit=8)
+        else:
+            records = self.db.list_recent_memories(gid, limit=8)
+        if not records:
+            yield event.plain_result("当前群暂无持久化记忆。")
+            return
+        lines = [f"[{r.id}] (权重{r.importance}) {r.content}" for r in records]
+        yield event.plain_result("【本群持久化记忆】\n" + "\n".join(lines))
+
+    @filter.command("gl_mem_del")
+    async def cmd_mem_del(self, event: AstrMessageEvent, memory_id: int = 0) -> Any:
+        """删除本群指定 ID 的记忆：/gl_mem_del <id>"""
+        gid = self._get_group_id(event)
+        if not gid or memory_id <= 0:
+            yield event.plain_result("用法：/gl_mem_del <记忆ID>")
+            return
+        ok = self.db.delete_memory(gid, memory_id)
+        yield event.plain_result(f"记忆 #{memory_id} 已删除。" if ok else f"未找到记忆 #{memory_id}。")
+
+    @filter.command("gl_profile")
+    async def cmd_profile(self, event: AstrMessageEvent) -> Any:
+        """查看本群已记录的成员画像"""
+        gid = self._get_group_id(event)
+        if not gid:
+            yield event.plain_result("请在群聊中使用此指令。")
+            return
+        profiles = self.db.list_member_profiles(gid, limit=15)
+        if not profiles:
+            yield event.plain_result("当前群暂无成员画像。")
+            return
+        lines = [f"- {p.nickname or p.user_id}({p.user_id}): {p.profile_text}" for p in profiles]
+        yield event.plain_result("【本群成员画像】\n" + "\n".join(lines))
+
+    @filter.command("gl_summarize")
+    async def cmd_summarize(self, event: AstrMessageEvent) -> Any:
+        """手动触发一次本群旁听缓冲记忆提炼"""
+        gid = self._get_group_id(event)
+        if not gid:
+            yield event.plain_result("请在群聊中使用此指令。")
+            return
+        batch = self.buffer.pop_unsummarized_batch(gid)
+        if not batch:
+            yield event.plain_result("当前没有待提炼的新群聊记录。")
+            return
+        provider = self._get_provider(str(self._mem_cfg.get("summary_provider_id", "")), event)
+        if provider is None:
+            yield event.plain_result("未找到可用的摘要模型 Provider。")
+            return
+        mems, profs = await self.summarizer.summarize_lines(
+            gid, [m.format_line() for m in batch], provider
+        )
+        yield event.plain_result(f"提炼完成：新增群记忆 {mems} 条，更新成员画像 {profs} 人。")
+
+    @filter.command("gl_vision_mode")
+    async def cmd_vision_mode(self, event: AstrMessageEvent, mode: str = "") -> Any:
+        """动态切换识图触发模式：/gl_vision_mode <on_trigger|silent_all>"""
+        mode = mode.strip().lower()
+        if mode not in ("on_trigger", "silent_all"):
+            yield event.plain_result(
+                f"当前识图模式：{self.vision_mode}\n可选切换：/gl_vision_mode on_trigger 或 /gl_vision_mode silent_all"
+            )
+            return
+        self.vision_mode = mode
+        yield event.plain_result(f"识图模式已切换为：{mode}")
+
+    async def terminate(self) -> None:
+        for task in list(self._bg_tasks):
+            task.cancel()
+        self.db.close()

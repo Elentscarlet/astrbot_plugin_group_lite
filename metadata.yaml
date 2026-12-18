@@ -1,0 +1,12 @@
+name: astrbot_plugin_group_lite
+desc: 面向群聊的轻量级高缓存命中率插件：块状上下文截断 + SQLite 持久化记忆 + 识图/生图(ComfyUI & OpenAI)/生语音(可插拔)
+help: |
+  核心能力：
+  1. 块状上下文截断与前缀净化（提升 LLM Prompt Caching 命中率）
+  2. 群聊持久化记忆（SQLite + FTS5 + 成员画像 + 可选 Embedding 混合检索）
+  3. 识图（复用 AstrBot 模型，全量静默/按需触发可切换，带本地图片哈希去重缓存）
+  4. 生图（支持本地 Tailscale ComfyUI Workflow 与 OpenAI 兼容接口）
+  5. 生语音（可插拔 TTS 适配器，预置 OpenAI 兼容与通用 HTTP 模板，适配本地 Tailscale 服务）
+version: 0.1.0
+author: Custom
+repo: ""

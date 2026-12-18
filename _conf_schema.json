@@ -1,0 +1,309 @@
+{
+  "group_scope": {
+    "description": "群聊作用域设置",
+    "type": "object",
+    "items": {
+      "enabled_groups": {
+        "description": "白名单群号（留空表示对所有群生效）",
+        "type": "list",
+        "default": []
+      },
+      "disabled_groups": {
+        "description": "黑名单群号（优先级高于白名单）",
+        "type": "list",
+        "default": []
+      }
+    }
+  },
+  "cache_control": {
+    "description": "上下文与缓存命中率优化",
+    "type": "object",
+    "items": {
+      "enable_chunk_eviction": {
+        "description": "接管上下文截断（块状淘汰替代逐条滑动，大幅提升前缀缓存命中率）",
+        "type": "bool",
+        "default": true
+      },
+      "max_turns": {
+        "description": "触发块状淘汰的最大对话轮数（建议把 AstrBot 原生上下文上限设得比此值大）",
+        "type": "int",
+        "default": 30
+      },
+      "evict_chunk": {
+        "description": "每次触发淘汰时一次性归档并移除的最旧轮数",
+        "type": "int",
+        "default": 10
+      },
+      "inject_current_time": {
+        "description": "是否在当轮动态尾部注入当前时间（不污染 system_prompt 前缀）",
+        "type": "bool",
+        "default": true
+      },
+      "strip_dynamic_from_system": {
+        "description": "是否尽力保留纯净静态 system_prompt（避免插件自身向 system_prompt 拼接动态块）",
+        "type": "bool",
+        "default": true
+      }
+    }
+  },
+  "memory": {
+    "description": "群聊持久化记忆（SQLite 轻量存储）",
+    "type": "object",
+    "items": {
+      "enabled": {
+        "description": "启用群聊持久化记忆与旁听缓冲",
+        "type": "bool",
+        "default": true
+      },
+      "summary_provider_id": {
+        "description": "后台记忆提炼/摘要模型（建议选便宜快速的模型，留空则回退当前会话模型）",
+        "type": "string",
+        "default": "",
+        "_special": "select_provider"
+      },
+      "buffer_size": {
+        "description": "每群内存旁听环形队列保留的近期消息条数",
+        "type": "int",
+        "default": 20
+      },
+      "inject_buffer_count": {
+        "description": "触发回复时最多附带的近期旁听消息条数",
+        "type": "int",
+        "default": 8
+      },
+      "auto_summarize_threshold": {
+        "description": "旁听消息累计达到多少条后后台异步提炼一次群记忆（0 表示仅在块状截断时提炼）",
+        "type": "int",
+        "default": 40
+      },
+      "recall_top_k": {
+        "description": "每次回复最多召回的群记忆条数",
+        "type": "int",
+        "default": 5
+      },
+      "max_memory_chars": {
+        "description": "单次注入记忆与画像的总字符上限（控制当轮 Token 开销）",
+        "type": "int",
+        "default": 600
+      },
+      "enable_embedding": {
+        "description": "是否开启可选 Embedding 向量混合检索（向量以 BLOB 存于同一 SQLite，超时自动降级纯 FTS5）",
+        "type": "bool",
+        "default": false
+      },
+      "embedding_api_base": {
+        "description": "Embedding OpenAI 兼容接口地址（如 Tailscale 本地或远程服务，例：http://100.x.x.x:11434/v1）",
+        "type": "string",
+        "default": ""
+      },
+      "embedding_api_key": {
+        "description": "Embedding API Key（本地服务可留空）",
+        "type": "string",
+        "default": ""
+      },
+      "embedding_model": {
+        "description": "Embedding 模型名称（如 bge-m3 / text-embedding-3-small）",
+        "type": "string",
+        "default": "bge-m3"
+      },
+      "embedding_timeout": {
+        "description": "Embedding 单次检索超时秒数（超时立即降级回纯 FTS5）",
+        "type": "float",
+        "default": 1.5
+      }
+    }
+  },
+  "vision": {
+    "description": "识图设置（复用 AstrBot 现有模型）",
+    "type": "object",
+    "items": {
+      "enabled": {
+        "description": "启用群聊识图能力",
+        "type": "bool",
+        "default": true
+      },
+      "provider_id": {
+        "description": "手动点选 AstrBot 已配置的视觉模型",
+        "type": "string",
+        "default": "",
+        "_special": "select_provider"
+      },
+      "mode": {
+        "description": "识图触发模式",
+        "type": "string",
+        "default": "on_trigger",
+        "options": [
+          "on_trigger",
+          "silent_all"
+        ],
+        "hint": "on_trigger: 仅触发机器人/引用图片时识图(省钱)；silent_all: 群内发图自动后台识图并进旁听缓冲"
+      },
+      "prompt": {
+        "description": "识图提示词（建议简短以节省 Token）",
+        "type": "string",
+        "default": "请用简明中文描述这张图片的关键内容、文字或表情包含义，不超过80字。"
+      },
+      "cache_max_items": {
+        "description": "本地图片哈希去重缓存最大条目数",
+        "type": "int",
+        "default": 2000
+      },
+      "timeout": {
+        "description": "单次识图超时秒数",
+        "type": "float",
+        "default": 20.0
+      }
+    }
+  },
+  "t2i": {
+    "description": "生图设置（支持 Tailscale 本地 ComfyUI 与 OpenAI 兼容接口）",
+    "type": "object",
+    "items": {
+      "enabled": {
+        "description": "启用生图能力（注册 LLM Tool 与 /draw 指令）",
+        "type": "bool",
+        "default": true
+      },
+      "backend": {
+        "description": "生图后端类型",
+        "type": "string",
+        "default": "comfyui",
+        "options": [
+          "comfyui",
+          "openai"
+        ]
+      },
+      "comfyui_base_url": {
+        "description": "ComfyUI 服务地址（Tailscale 内网地址，例：http://100.x.x.x:8188）",
+        "type": "string",
+        "default": "http://127.0.0.1:8188"
+      },
+      "comfyui_workflow_path": {
+        "description": "自定义 ComfyUI API Workflow JSON 路径（留空使用插件内置 templates/comfyui_default.json）",
+        "type": "string",
+        "default": ""
+      },
+      "comfyui_default_negative": {
+        "description": "ComfyUI 默认负面提示词",
+        "type": "string",
+        "default": "lowres, bad anatomy, bad hands, text, error, blurry, watermark"
+      },
+      "comfyui_poll_timeout": {
+        "description": "ComfyUI 生成等待超时秒数",
+        "type": "float",
+        "default": 120.0
+      },
+      "openai_base_url": {
+        "description": "OpenAI 兼容生图 API Base URL（例：https://api.openai.com/v1 或本地代理）",
+        "type": "string",
+        "default": "https://api.openai.com/v1"
+      },
+      "openai_api_key": {
+        "description": "OpenAI 兼容生图 API Key",
+        "type": "string",
+        "default": ""
+      },
+      "openai_model": {
+        "description": "OpenAI 兼容生图模型名（如 gpt-image-1 / dall-e-3）",
+        "type": "string",
+        "default": "gpt-image-1"
+      },
+      "openai_size": {
+        "description": "OpenAI 默认图片尺寸",
+        "type": "string",
+        "default": "1024x1024"
+      },
+      "max_concurrency": {
+        "description": "生图全局最大并发数（本地显卡建议设为 1）",
+        "type": "int",
+        "default": 1
+      },
+      "user_cooldown_sec": {
+        "description": "单用户生图冷却时间（秒）",
+        "type": "int",
+        "default": 30
+      },
+      "connect_timeout": {
+        "description": "Tailscale 连接探测超时秒数（超时判定本地节点离线）",
+        "type": "float",
+        "default": 4.0
+      }
+    }
+  },
+  "tts": {
+    "description": "生语音设置（可插拔适配器，适配本地 Tailscale 服务）",
+    "type": "object",
+    "items": {
+      "enabled": {
+        "description": "启用生语音能力（注册 LLM Tool 与 /say 指令）",
+        "type": "bool",
+        "default": false
+      },
+      "backend": {
+        "description": "TTS 后端适配器类型",
+        "type": "string",
+        "default": "openai",
+        "options": [
+          "openai",
+          "generic_http"
+        ],
+        "hint": "openai: 兼容 /v1/audio/speech (如 Fish-Speech/OpenAI)；generic_http: 自定义 HTTP JSON 模板 (如 GPT-SoVITS/CosyVoice)"
+      },
+      "base_url": {
+        "description": "TTS 服务地址（Tailscale 内网地址，例：http://100.x.x.x:8080/v1）",
+        "type": "string",
+        "default": "http://127.0.0.1:8080/v1"
+      },
+      "api_key": {
+        "description": "TTS API Key（本地无鉴权可留空）",
+        "type": "string",
+        "default": ""
+      },
+      "model": {
+        "description": "OpenAI 兼容模式下的模型名",
+        "type": "string",
+        "default": "tts-1"
+      },
+      "voice": {
+        "description": "默认音色 / 参考角色名",
+        "type": "string",
+        "default": "alloy"
+      },
+      "response_format": {
+        "description": "音频返回格式（mp3 / wav / opus）",
+        "type": "string",
+        "default": "mp3"
+      },
+      "generic_endpoint": {
+        "description": "generic_http 模式下的完整请求 URL（例：http://100.x.x.x:9880/tts）",
+        "type": "string",
+        "default": ""
+      },
+      "generic_body_template": {
+        "description": "generic_http 模式下的 JSON 请求体模板，支持 {{text}} 与 {{voice}} 占位符",
+        "type": "string",
+        "default": "{\"text\": \"{{text}}\", \"voice\": \"{{voice}}\"}"
+      },
+      "max_text_length": {
+        "description": "单次语音合成最大字符数",
+        "type": "int",
+        "default": 200
+      },
+      "max_concurrency": {
+        "description": "语音合成全局最大并发数",
+        "type": "int",
+        "default": 1
+      },
+      "user_cooldown_sec": {
+        "description": "单用户生语音冷却时间（秒）",
+        "type": "int",
+        "default": 15
+      },
+      "timeout": {
+        "description": "单次语音合成超时秒数",
+        "type": "float",
+        "default": 30.0
+      }
+    }
+  }
+}
