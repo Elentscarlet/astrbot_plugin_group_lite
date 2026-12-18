@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from astrbot.api import AstrBotConfig
+from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import Image, Plain, Record
 from astrbot.api.provider import LLMResponse, ProviderRequest
@@ -29,8 +29,6 @@ from .multimodal.t2i import (
     ServiceOfflineError,
 )
 from .multimodal.tts import BaseTTSAdapter, GenericHTTPTTSAdapter, OpenAITTSAdapter
-
-logger = logging.getLogger("astrbot_plugin_group_lite")
 
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
 
