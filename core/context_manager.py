@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -30,6 +32,7 @@ class ChunkContextManager:
         self.total_requests: int = 0
         self.stable_prefix_requests: int = 0
         self.total_evictions: int = 0
+        self._windows: dict[str, tuple[int, bytes]] = {}
 
     @staticmethod
     def _get_role(msg: Any) -> str:
@@ -65,7 +68,7 @@ class ChunkContextManager:
                 boundaries.append(idx)
         return boundaries
 
-    def process_contexts(self, contexts: list[Any]) -> EvictionResult:
+    def process_contexts(self, contexts: list[Any], scope: str | None = None) -> EvictionResult:
         """原地检查并按需执行块状截断。
 
         保证：
@@ -74,19 +77,41 @@ class ChunkContextManager:
         """
         self.total_requests += 1
         if not contexts:
+            if scope is not None:
+                self._windows.pop(scope, None)
             self.stable_prefix_requests += 1
             return EvictionResult(evicted=False, kept_count=0)
 
         boundaries = self._find_turn_boundaries(contexts)
         turn_count = len(boundaries)
 
-        if turn_count < self.max_turns:
+        # 核心可能保留完整历史，也可能滑动窗口。用保留区前两轮定位上次边界。
+        def anchor(start: int) -> bytes:
+            end = boundaries[start + 2] if start + 2 < turn_count else len(contexts)
+            messages = contexts[boundaries[start]:end]
+            data = [(self._get_role(m), self._extract_text(m)) for m in messages]
+            return hashlib.sha256(json.dumps(data, ensure_ascii=False).encode()).digest()
+
+        previous = 0
+        if scope is not None and scope in self._windows:
+            offset, fingerprint = self._windows.pop(scope)
+            for idx in range(min(offset, turn_count - 2), -1, -1):
+                if anchor(idx) == fingerprint:
+                    previous = idx
+                    self._windows[scope] = (idx, fingerprint)
+                    break
+
+        remaining = turn_count - previous
+        if remaining < self.max_turns and not previous:
             self.stable_prefix_requests += 1
             return EvictionResult(evicted=False, kept_count=len(contexts))
 
-        # 计算要保留的新起点索引：一次性淘汰最旧 evict_chunk 轮
-        target_drop_turns = min(self.evict_chunk, max(1, turn_count - 2))
-        cut_index = boundaries[target_drop_turns]
+        chunks = max(0, (remaining - self.max_turns) // self.evict_chunk + 1)
+        target_drop_turns = chunks * self.evict_chunk
+        start = previous + target_drop_turns
+        cut_index = boundaries[start]
+        if scope is not None and target_drop_turns:
+            self._windows[scope] = (start, anchor(start))
 
         # 保留任何位于首条 user 之前的 system 消息
         first_user_idx = boundaries[0]
@@ -94,11 +119,14 @@ class ChunkContextManager:
             m for m in contexts[:first_user_idx] if self._get_role(m) == "system"
         ]
 
-        raw_evicted = contexts[first_user_idx:cut_index]
+        raw_evicted = contexts[boundaries[previous]:cut_index]
         kept_tail = contexts[cut_index:]
 
         # 原地更新 contexts，确保 AstrBot 后续序列化直接生效
         contexts[:] = leading_system + kept_tail
+        if not target_drop_turns:
+            self.stable_prefix_requests += 1
+            return EvictionResult(kept_count=len(contexts))
 
         evicted_dicts: list[dict[str, str]] = []
         for m in raw_evicted:

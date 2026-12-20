@@ -365,10 +365,12 @@ class GroupLitePlugin(Star):
 
         # 1. 块状上下文淘汰（核心提缓存手段）
         if self._cache_cfg.get("enable_chunk_eviction", True) and isinstance(req.contexts, list):
-            evict_res = self.ctx_manager.process_contexts(req.contexts)
+            # 只裁剪请求副本。Agent 提交回复前回写历史会改变会话版本。
+            conversation = getattr(req, "conversation", None)
+            cid = getattr(conversation, "cid", None) or getattr(event, "unified_msg_origin", scope_key)
+            req.contexts = list(req.contexts)
+            evict_res = self.ctx_manager.process_contexts(req.contexts, str(cid))
             if evict_res.evicted:
-                # 同步尽力回写 AstrBot 会话存储，保证后续轮次前缀保持稳定
-                self._spawn_bg(self._sync_conversation_history(event, list(req.contexts)))
                 # 淘汰的旧对话块后台异步提炼为群记忆
                 if self._mem_cfg.get("enabled", True) and evict_res.evicted_messages:
                     lines = [f"{m['role']}: {m['content']}" for m in evict_res.evicted_messages]
@@ -510,19 +512,6 @@ class GroupLitePlugin(Star):
             self._last_prefix_fp[scope_key] = (sys_hash, ctx_hashes, sys_prompt)
         except Exception as exc:
             logger.debug("Log LLM input snapshot skipped: %s", exc)
-
-    async def _sync_conversation_history(self, event: AstrMessageEvent, new_contexts: list[Any]) -> None:
-        """尽力将块状截断后的上下文同步回 AstrBot 会话管理器，确保下一轮继续命中前缀缓存。"""
-        conv_mgr = getattr(self.context, "conversation_manager", None)
-        if conv_mgr is None:
-            return
-        try:
-            umo = event.unified_msg_origin
-            cid = await conv_mgr.get_curr_conversation_id(umo)
-            if cid and hasattr(conv_mgr, "update_conversation"):
-                await conv_mgr.update_conversation(umo, cid, history=new_contexts)
-        except Exception as exc:
-            logger.debug("Optional conversation history sync skipped: %s", exc)
 
     @filter.on_llm_response()
     async def on_llm_response(self, event: AstrMessageEvent, resp: LLMResponse) -> None:

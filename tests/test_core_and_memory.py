@@ -27,6 +27,27 @@ from astrbot_plugin_group_lite.multimodal.tts.generic_http import GenericHTTPTTS
 
 
 class TestChunkContextManager(unittest.TestCase):
+    def test_request_window_with_core_owned_history(self) -> None:
+        mgr = ChunkContextManager(max_turns=6, evict_chunk=2)
+        history = [{"role": "user", "content": str(i)} for i in range(10)]
+        for left, right, head, archived in [
+            (0, 6, "2", ["0", "1"]),
+            (0, 7, "2", []),
+            (1, 8, "4", ["2", "3"]),
+            (4, 9, "4", []),
+            (4, 10, "6", ["4", "5"]),
+        ]:
+            request = history[left:right]
+            result = mgr.process_contexts(request, "a")
+            self.assertEqual(request[0]["content"], head)
+            self.assertEqual([m["content"] for m in result.evicted_messages], archived)
+            self.assertEqual(result.evicted, bool(archived))
+        request = history[:]
+        self.assertEqual(mgr.process_contexts(request, "b").evicted_turns, 6)
+        self.assertEqual(len(request), 4)
+        mgr.process_contexts([], "a")
+        self.assertTrue(mgr.process_contexts(history[:], "a").evicted)
+
     def test_chunk_eviction_preserves_prefix_and_system(self) -> None:
         mgr = ChunkContextManager(max_turns=6, evict_chunk=2)
         contexts = [{"role": "system", "content": "static persona"}]
