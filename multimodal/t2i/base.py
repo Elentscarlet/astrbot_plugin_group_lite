@@ -24,5 +24,6 @@ class BaseT2IAdapter(ABC):
         width: int = 1024,
         height: int = 1024,
         seed: int | None = None,
+        loras: str = "",
     ) -> T2IResult:
         """异步生成图片并返回二进制内容。"""

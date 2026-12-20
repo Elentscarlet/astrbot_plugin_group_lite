@@ -177,6 +177,29 @@
         "type": "string",
         "default": "lowres, bad anatomy, bad hands, text, error, blurry, watermark"
       },
+      "comfyui_default_loras": {
+        "description": "ComfyUI 默认 LoRA 语法（用于工作流中的 {{loras}} 占位符，如 ComfyUI-Lora-Manager）",
+        "type": "string",
+        "default": "<lora:Anima_detailer_by_Volnovik_v2:1.0>,<lora:ANMRurudot_F4H_1530:1.0>"
+      },
+      "comfyui_dynamic_loras": {
+        "description": "可动态选用的 LoRA 列表（会自动生成静态说明提示词提供给 LLM 按需调用）",
+        "type": "list",
+        "default": [
+          "aigrils(anima) V2 | 1.0 | 二次元美少女画风增强"
+        ],
+        "hint": "每条格式：LoRA名 | 默认权重 | 用途/触发词说明（权重可省略默认 1.0，也支持 <lora:名称:权重> | 说明）"
+      },
+      "comfyui_lora_merge_mode": {
+        "description": "当生图请求包含额外 <lora:...> 时的合并方式",
+        "type": "string",
+        "default": "append",
+        "options": [
+          "append",
+          "override"
+        ],
+        "hint": "append: 追加到默认 LoRA 后（同名 LoRA 自动以新权重覆盖）；override: 完全替换默认 LoRA"
+      },
       "comfyui_poll_timeout": {
         "description": "ComfyUI 生成等待超时秒数",
         "type": "float",

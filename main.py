@@ -28,6 +28,10 @@ from .multimodal.t2i import (
     ComfyUIAdapter,
     OpenAIImageAdapter,
     ServiceOfflineError,
+    build_dynamic_lora_prompt,
+    extract_lora_tags,
+    parse_dynamic_lora_catalog,
+    resolve_lora_input,
 )
 from .multimodal.tts import BaseTTSAdapter, GenericHTTPTTSAdapter, OpenAITTSAdapter
 
@@ -123,6 +127,19 @@ class GroupLitePlugin(Star):
         )
         self.t2i_adapter: BaseT2IAdapter = self._build_t2i_adapter()
         self.tts_adapter: BaseTTSAdapter = self._build_tts_adapter()
+        self.dynamic_lora_catalog = parse_dynamic_lora_catalog(
+            self._t2i_cfg.get("comfyui_dynamic_loras")
+        )
+        if (
+            self._t2i_cfg.get("enabled", True)
+            and str(self._t2i_cfg.get("backend", "comfyui")).lower() == "comfyui"
+        ):
+            self._static_lora_prompt: str = build_dynamic_lora_prompt(
+                self.dynamic_lora_catalog,
+                default_loras=str(self._t2i_cfg.get("comfyui_default_loras", "")),
+            )
+        else:
+            self._static_lora_prompt = ""
 
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._t2i_calls: int = 0
@@ -145,11 +162,17 @@ class GroupLitePlugin(Star):
             )
 
         wf_custom = str(self._t2i_cfg.get("comfyui_workflow_path", "")).strip()
-        wf_path = Path(wf_custom) if wf_custom else (self.plugin_dir / "templates" / "comfyui_default.json")
+        if wf_custom:
+            wf_candidate = Path(wf_custom)
+            wf_path = wf_candidate if wf_candidate.is_absolute() else (self.plugin_dir / wf_candidate)
+        else:
+            wf_path = self.plugin_dir / "templates" / "comfyui_default.json"
         return ComfyUIAdapter(
             base_url=str(self._t2i_cfg.get("comfyui_base_url", "http://127.0.0.1:8188")),
             workflow_path=wf_path,
             default_negative=str(self._t2i_cfg.get("comfyui_default_negative", "")),
+            default_loras=str(self._t2i_cfg.get("comfyui_default_loras", "")),
+            lora_merge_mode=str(self._t2i_cfg.get("comfyui_lora_merge_mode", "append")),
             connect_timeout=connect_timeout,
             poll_timeout=float(self._t2i_cfg.get("comfyui_poll_timeout", 120.0)),
         )
@@ -363,6 +386,16 @@ class GroupLitePlugin(Star):
             self._log_llm_request_snapshot(scope_key, req, dyn_chars=0)
             return
 
+        # 0. 静态附加动态 LoRA 说明提示词（内容固定不变，不影响 system_prompt 前缀缓存）
+        if self._static_lora_prompt and hasattr(req, "system_prompt"):
+            cur_sys = str(req.system_prompt or "")
+            if self._static_lora_prompt not in cur_sys:
+                req.system_prompt = (
+                    f"{cur_sys}\n\n{self._static_lora_prompt}"
+                    if cur_sys
+                    else self._static_lora_prompt
+                )
+
         # 1. 块状上下文淘汰（核心提缓存手段）
         if self._cache_cfg.get("enable_chunk_eviction", True) and isinstance(req.contexts, list):
             # 只裁剪请求副本。Agent 提交回复前回写历史会改变会话版本。
@@ -553,6 +586,7 @@ class GroupLitePlugin(Star):
         negative_prompt: str = "",
         width: int = 1024,
         height: int = 1024,
+        loras: str = "",
     ) -> str:
         """根据描述生成一张图片并直接发送到当前群聊。当群友明确要求画图、生图、配图时调用。
 
@@ -561,10 +595,18 @@ class GroupLitePlugin(Star):
             negative_prompt (string): 可选，必须使用英文逗号分隔的负面提示词，描述不想出现的元素。
             width (number): 图片宽度像素，默认 1024。
             height (number): 图片高度像素，默认 1024。
+            loras (string): 可选，按需从系统提示中的 [可用动态 LoRA 列表] 选用 LoRA（直接写名称如 "aigrils(anima) V2" 或 "<lora:名称:权重>"，多个用逗号分隔），留空则使用默认 LoRA。
         """
         if not self._t2i_cfg.get("enabled", True):
             return "生图功能未启用。"
-        return await self._execute_t2i(event, prompt, negative_prompt, int(width), int(height))
+        return await self._execute_t2i(
+            event,
+            prompt,
+            negative_prompt,
+            int(width),
+            int(height),
+            loras=loras,
+        )
 
     @filter.llm_tool(name="send_group_voice")
     async def tool_send_voice(
@@ -647,6 +689,7 @@ class GroupLitePlugin(Star):
         negative_prompt: str = "",
         width: int = 1024,
         height: int = 1024,
+        loras: str = "",
     ) -> str:
         uid = str(event.get_sender_id() if hasattr(event, "get_sender_id") else "anon")
         remain = self.t2i_limiter.check_cooldown(uid)
@@ -656,7 +699,13 @@ class GroupLitePlugin(Star):
         self.t2i_limiter.mark_used(uid)
         async with self.t2i_limiter.semaphore:
             try:
-                en_prompt = await self._translate_t2i_text(event, prompt, is_negative=False)
+                clean_prompt, prompt_loras = extract_lora_tags(prompt)
+                resolved_arg_loras = resolve_lora_input(loras, self.dynamic_lora_catalog)
+                resolved_prompt_loras = resolve_lora_input(prompt_loras, self.dynamic_lora_catalog)
+                combined_loras = ",\n".join(
+                    part for part in (resolved_arg_loras, resolved_prompt_loras) if part
+                )
+                en_prompt = await self._translate_t2i_text(event, clean_prompt, is_negative=False)
                 en_negative = (
                     await self._translate_t2i_text(event, negative_prompt, is_negative=True)
                     if negative_prompt
@@ -667,6 +716,7 @@ class GroupLitePlugin(Star):
                     negative_prompt=en_negative,
                     width=max(256, min(2048, width)),
                     height=max(256, min(2048, height)),
+                    loras=combined_loras,
                 )
                 img_path = self._save_tmp_media(res.image_bytes, "t2i", res.ext)
                 await event.send(event.chain_result([Image.fromFileSystem(str(img_path))]))

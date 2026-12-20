@@ -31,6 +31,7 @@ class OpenAIImageAdapter(BaseT2IAdapter):
         width: int = 1024,
         height: int = 1024,
         seed: int | None = None,
+        loras: str = "",
     ) -> T2IResult:
         url = f"{self.base_url}/images/generations"
         headers = {"Content-Type": "application/json"}

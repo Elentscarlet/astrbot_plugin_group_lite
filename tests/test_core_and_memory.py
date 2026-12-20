@@ -22,7 +22,14 @@ from astrbot_plugin_group_lite.core.limiter import RateLimiter
 from astrbot_plugin_group_lite.memory.db import MemoryDB
 from astrbot_plugin_group_lite.memory.retriever import MemoryRetriever
 from astrbot_plugin_group_lite.memory.summarizer import MemorySummarizer
-from astrbot_plugin_group_lite.multimodal.t2i.comfyui import ComfyUIAdapter
+from astrbot_plugin_group_lite.multimodal.t2i.comfyui import (
+    ComfyUIAdapter,
+    build_dynamic_lora_prompt,
+    extract_lora_tags,
+    merge_lora_syntax,
+    parse_dynamic_lora_catalog,
+    resolve_lora_input,
+)
 from astrbot_plugin_group_lite.multimodal.tts.generic_http import GenericHTTPTTSAdapter
 
 
@@ -158,6 +165,87 @@ class TestMultimodalTemplates(unittest.TestCase):
         self.assertEqual(wf["5"]["inputs"]["height"], 512)
         self.assertEqual(wf["6"]["inputs"]["text"], "a cute cat")
         self.assertEqual(wf["7"]["inputs"]["text"], "bad")
+
+    def test_comfyui_anima_lora_manager_template_and_merge(self) -> None:
+        default_loras = "<lora:Anima_detailer_by_Volnovik_v2:1.0>,<lora:ANMRurudot_F4H_1530:1.0>"
+        wf_path = Path(__file__).resolve().parents[1] / "templates" / "anima_for_bot.json"
+        adapter = ComfyUIAdapter(
+            "http://100.64.0.1:8188",
+            wf_path,
+            default_negative="lowres, bad hands",
+            default_loras=default_loras,
+            lora_merge_mode="append",
+        )
+
+        # 1. 无额外 LoRA 时使用默认 LoRA
+        wf_default = adapter._load_workflow("1girl, silver hair", "", 800, 1024, 12345)
+        self.assertEqual(wf_default["73"]["inputs"]["noise_seed"], 12345)
+        self.assertEqual(wf_default["68"]["inputs"]["width"], 800)
+        self.assertEqual(wf_default["68"]["inputs"]["height"], 1024)
+        self.assertIn("1girl, silver hair", wf_default["67"]["inputs"]["text"])
+        self.assertEqual(wf_default["71"]["inputs"]["text"], "lowres, bad hands")
+        self.assertEqual(
+            wf_default["138"]["inputs"]["value"],
+            "<lora:Anima_detailer_by_Volnovik_v2:1.0>,\n<lora:ANMRurudot_F4H_1530:1.0>",
+        )
+
+        # 2. append 模式：追加新 LoRA 且同名 LoRA 自动覆盖权重
+        wf_append = adapter._load_workflow(
+            "1girl",
+            "",
+            800,
+            1024,
+            99,
+            loras="<lora:Anima_detailer_by_Volnovik_v2:0.6>, <lora:aigrils(anima) V2:0.8>",
+        )
+        self.assertEqual(
+            wf_append["138"]["inputs"]["value"],
+            "<lora:Anima_detailer_by_Volnovik_v2:0.6>,\n<lora:ANMRurudot_F4H_1530:1.0>,\n<lora:aigrils(anima) V2:0.8>",
+        )
+
+        # 3. override 模式：完全替换默认 LoRA
+        merged_override = merge_lora_syntax(
+            default_loras,
+            "<lora:aigrils(anima) V2:0.9>",
+            mode="override",
+        )
+        self.assertEqual(merged_override, "<lora:aigrils(anima) V2:0.9>")
+
+        # 4. 从中英文提示词中剥离 <lora:...> 避免翻译器破坏
+        cleaned, extracted = extract_lora_tags("一个银发少女, <lora:aigrils(anima) V2:0.8>, 在樱花树下")
+        self.assertEqual(cleaned, "一个银发少女, 在樱花树下")
+        self.assertEqual(extracted, "<lora:aigrils(anima) V2:0.8>")
+
+    def test_dynamic_lora_catalog_prompt_and_resolve(self) -> None:
+        catalog = parse_dynamic_lora_catalog(
+            [
+                "aigrils(anima) V2 | 0.85 | 二次元美少女画风增强",
+                "ink_style | 水墨古风插画",
+                "<lora:pixel_art:0.7> | 像素风",
+            ]
+        )
+        self.assertEqual(len(catalog), 3)
+        self.assertEqual(catalog[0].name, "aigrils(anima) V2")
+        self.assertEqual(catalog[0].weight, "0.85")
+        self.assertEqual(catalog[1].weight, "1.0")
+        self.assertEqual(catalog[2].name, "pixel_art")
+        self.assertEqual(catalog[2].weight, "0.7")
+
+        guide = build_dynamic_lora_prompt(
+            catalog,
+            default_loras="<lora:Anima_detailer_by_Volnovik_v2:1.0>,<lora:ANMRurudot_F4H_1530:1.0>",
+        )
+        self.assertIn("[可用动态 LoRA 列表]", guide)
+        self.assertIn("aigrils(anima) V2", guide)
+        self.assertIn("二次元美少女画风增强", guide)
+        self.assertIn("Anima_detailer_by_Volnovik_v2", guide)
+
+        # LLM 直接传名称 / 带权重名称 / 完整标签都能规范解析
+        resolved = resolve_lora_input("aigrils(anima) V2, ink_style:0.6, <lora:pixel_art:0.9>", catalog)
+        self.assertEqual(
+            resolved,
+            "<lora:aigrils(anima) V2:0.85>,\n<lora:ink_style:0.6>,\n<lora:pixel_art:0.9>",
+        )
 
     def test_generic_tts_json_escaping(self) -> None:
         adapter = GenericHTTPTTSAdapter(
