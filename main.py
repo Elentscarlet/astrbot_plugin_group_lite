@@ -129,6 +129,8 @@ class GroupLitePlugin(Star):
         self._tts_calls: int = 0
         self.llm_cache_tracker = LLMCacheTracker()
         self._last_prefix_fp: dict[str, tuple[str, list[str], str]] = {}
+        self._req_start_ts: dict[str, float] = {}
+        self._last_req_ts: dict[str, float] = {}
 
     # -------------------- 初始化辅助 --------------------
 
@@ -359,26 +361,49 @@ class GroupLitePlugin(Star):
         """接管块状上下文截断 + 后置注入动态记忆/旁听/识图，严格保护 system_prompt 静态前缀。"""
         group_id = self._get_group_id(event)
         scope_key = group_id or str(getattr(event, "unified_msg_origin", "global"))
-        if not self._is_group_enabled(group_id):
-            self._log_llm_request_snapshot(scope_key, req, dyn_chars=0)
-            return
+        now = time.monotonic()
+        prev_ts = self._last_req_ts.get(scope_key)
+        gap_sec = (now - prev_ts) if prev_ts is not None else None
+        self._req_start_ts[scope_key] = now
+        self._last_req_ts[scope_key] = now
 
-        # 1. 块状上下文淘汰（核心提缓存手段）
-        if self._cache_cfg.get("enable_chunk_eviction", True) and isinstance(req.contexts, list):
+        is_group_enabled = self._is_group_enabled(group_id)
+        is_private_evict_enabled = (
+            not group_id and bool(self._cache_cfg.get("enable_private_chunk_eviction", True))
+        )
+
+        # 1. 块状上下文淘汰（群聊与可选私聊均支持，核心提缓存与控长手段）
+        if (
+            (is_group_enabled or is_private_evict_enabled)
+            and self._cache_cfg.get("enable_chunk_eviction", True)
+            and isinstance(req.contexts, list)
+        ):
             evict_res = self.ctx_manager.process_contexts(req.contexts)
             if evict_res.evicted:
+                logger.info(
+                    "[Chunk Evict] scope=%s | 淘汰最旧 %d 轮，保留 %d 条消息",
+                    scope_key,
+                    evict_res.evicted_turns,
+                    evict_res.kept_count,
+                )
                 # 同步尽力回写 AstrBot 会话存储，保证后续轮次前缀保持稳定
                 self._spawn_bg(self._sync_conversation_history(event, list(req.contexts)))
-                # 淘汰的旧对话块后台异步提炼为群记忆
-                if self._mem_cfg.get("enabled", True) and evict_res.evicted_messages:
-                    lines = [f"{m['role']}: {m['content']}" for m in evict_res.evicted_messages]
-                    sum_provider = self._get_provider(
-                        str(self._mem_cfg.get("summary_provider_id", "")), event
-                    )
-                    if sum_provider is not None:
-                        self._spawn_bg(
-                            self.summarizer.summarize_lines(group_id, lines, sum_provider)
+                # 仅群聊场景将淘汰的旧对话块后台异步提炼为群记忆，并重置近期注入去重缓存
+                if is_group_enabled:
+                    self.retriever.reset_injection_cache(group_id)
+                    if self._mem_cfg.get("enabled", True) and evict_res.evicted_messages:
+                        lines = [f"{m['role']}: {m['content']}" for m in evict_res.evicted_messages]
+                        sum_provider = self._get_provider(
+                            str(self._mem_cfg.get("summary_provider_id", "")), event
                         )
+                        if sum_provider is not None:
+                            self._spawn_bg(
+                                self.summarizer.summarize_lines(group_id, lines, sum_provider)
+                            )
+
+        if not is_group_enabled:
+            self._log_llm_request_snapshot(scope_key, req, dyn_chars=0, gap_sec=gap_sec)
+            return
 
         # 2. 按需识图（复用 AstrBot 图片转述模型，原图不长期污染主历史）
         image_notes: list[str] = []
@@ -391,7 +416,7 @@ class GroupLitePlugin(Star):
                         image_refs, vision_provider, prompt_override=caption_prompt
                     )
 
-        # 3. 组装动态尾块（当前时间 + 识图文本 + 发言人画像 + 群记忆 + 近期旁听）
+        # 3. 组装动态尾块（当前时间 + 识图文本 + 发言人画像 + 群记忆 + 增量旁听）
         current_time_str = (
             time.strftime("%Y-%m-%d %H:%M (%a)", time.localtime())
             if self._cache_cfg.get("inject_current_time", True)
@@ -403,7 +428,15 @@ class GroupLitePlugin(Star):
             user_id = str(event.get_sender_id() if hasattr(event, "get_sender_id") else "")
             query = self._extract_plain_text(event)
             inject_buf_cnt = int(self._mem_cfg.get("inject_buffer_count", 8))
-            recent_lines = [m.format_line() for m in self.buffer.get_recent(group_id, inject_buf_cnt)]
+            recent_lines = [
+                m.format_line()
+                for m in self.buffer.pop_new_for_injection(
+                    group_id,
+                    inject_buf_cnt,
+                    exclude_user_id=user_id,
+                    exclude_content=query,
+                )
+            ]
             dynamic_block = await self.retriever.build_injection_block(
                 group_id=group_id,
                 user_id=user_id,
@@ -430,7 +463,57 @@ class GroupLitePlugin(Star):
             elif hasattr(req, "prompt") and isinstance(req.prompt, str):
                 req.prompt = f"{req.prompt}\n\n{dynamic_block}"
 
-        self._log_llm_request_snapshot(scope_key, req, dyn_chars=len(dynamic_block))
+        self._log_llm_request_snapshot(scope_key, req, dyn_chars=len(dynamic_block), gap_sec=gap_sec)
+
+    @staticmethod
+    def _summarize_extra_parts(req: ProviderRequest) -> tuple[int, int]:
+        """统计 req.extra_user_content_parts 的总条目数与总字符数（包含其他插件注入的内容）。"""
+        parts = getattr(req, "extra_user_content_parts", None)
+        if not isinstance(parts, list) or not parts:
+            return (0, 0)
+        total_chars = 0
+        for p in parts:
+            if isinstance(p, dict):
+                txt = p.get("text")
+                total_chars += len(str(txt)) if txt is not None else len(str(p))
+            else:
+                txt = getattr(p, "text", None)
+                total_chars += len(str(txt)) if txt is not None else len(str(p))
+        return (len(parts), total_chars)
+
+    @staticmethod
+    def _summarize_tools(req: ProviderRequest) -> tuple[int, str]:
+        """统计 req.func_tool 中的工具数量与签名哈希，便于排查工具定义抖动或过大。"""
+        ft = getattr(req, "func_tool", None)
+        if ft is None:
+            return (0, "none")
+        tools_list: list[Any] = []
+        if isinstance(ft, list):
+            tools_list = ft
+        else:
+            for attr in ("tools", "func_list", "functions"):
+                cand = getattr(ft, attr, None)
+                if isinstance(cand, list):
+                    tools_list = cand
+                    break
+            if not tools_list and hasattr(ft, "get_func_desc_openai_style"):
+                try:
+                    cand = ft.get_func_desc_openai_style()
+                    if isinstance(cand, list):
+                        tools_list = cand
+                except Exception:
+                    pass
+        if not tools_list:
+            return (0, "empty")
+        sig = json.dumps(
+            [
+                getattr(t, "name", None) or (t.get("function", {}).get("name") if isinstance(t, dict) else str(t))
+                for t in tools_list
+            ],
+            ensure_ascii=False,
+            default=str,
+        )
+        return (len(tools_list), hashlib.sha256(sig.encode("utf-8")).hexdigest()[:8])
 
     def _log_llm_request_snapshot(
         self,
@@ -438,8 +521,9 @@ class GroupLitePlugin(Star):
         req: ProviderRequest,
         *,
         dyn_chars: int = 0,
+        gap_sec: float | None = None,
     ) -> None:
-        """打印每轮输入摘要及 system_prompt / 历史头部哈希，便于定位缓存未命中原因。"""
+        """打印每轮输入摘要及 system_prompt / 历史头部 / extra_parts / tools 哈希，便于定位缓存未命中原因。"""
         try:
             sys_prompt = str(getattr(req, "system_prompt", "") or "")
             sys_hash = hashlib.sha256(sys_prompt.encode("utf-8")).hexdigest()[:8]
@@ -453,6 +537,10 @@ class GroupLitePlugin(Star):
 
             user_prompt = str(getattr(req, "prompt", "") or "").replace("\n", " ").strip()
             user_preview = user_prompt[:120] + ("..." if len(user_prompt) > 120 else "")
+
+            extra_cnt, extra_chars = self._summarize_extra_parts(req)
+            tool_cnt, tool_hash = self._summarize_tools(req)
+            gap_str = "首次" if gap_sec is None else f"{gap_sec:.1f}s"
 
             prev = self._last_prefix_fp.get(scope_key)
             first_diff_idx: int | None = None
@@ -473,8 +561,9 @@ class GroupLitePlugin(Star):
                     ctx_state = f"⚠第{first_diff_idx}条变化"
 
             logger.info(
-                '[LLM Input] scope=%s | ctx_msgs=%d | sys=%s(%s,%d字) | ctx=%s(%s) | dyn=%d字 | user="%s"',
+                '[LLM Input] scope=%s | gap=%s | ctx_msgs=%d | sys=%s(%s,%d字) | ctx=%s(%s) | dyn=%d字 | extra=%d(%d字) | tools=%d(%s) | user="%s"',
                 scope_key,
+                gap_str,
                 len(contexts),
                 sys_hash,
                 sys_state,
@@ -482,6 +571,10 @@ class GroupLitePlugin(Star):
                 ctx_head_hash,
                 ctx_state,
                 dyn_chars,
+                extra_cnt,
+                extra_chars,
+                tool_cnt,
+                tool_hash,
                 user_preview,
             )
 
@@ -526,13 +619,20 @@ class GroupLitePlugin(Star):
 
     @filter.on_llm_response()
     async def on_llm_response(self, event: AstrMessageEvent, resp: LLMResponse) -> None:
-        """记录大模型服务端真实返回的 Prompt Cache 命中 Token 统计。"""
-        parsed = self.llm_cache_tracker.record(resp)
+        """记录大模型服务端真实返回的 Prompt Cache 命中 Token 统计与耗时。"""
+        group_id = self._get_group_id(event)
+        scope_key = group_id or str(getattr(event, "unified_msg_origin", "global"))
+        start_ts = self._req_start_ts.pop(scope_key, None)
+        elapsed_str = f"{time.monotonic() - start_ts:.1f}s" if start_ts is not None else "n/a"
+
+        parsed = self.llm_cache_tracker.record(resp, scope_key=scope_key)
         if parsed is None:
             logger.debug("LLM response without usage metadata.")
             return
         inp, cached, out = parsed
+        miss = max(0, inp - cached)
         cur_rate = (cached / inp * 100.0) if inp > 0 else 0.0
+        scope_stats = self.llm_cache_tracker.get_stats(scope_key)
         total_stats = self.llm_cache_tracker.get_stats()
         extra = ""
         if cached == 0 and inp > 0:
@@ -545,11 +645,15 @@ class GroupLitePlugin(Star):
             if raw_usage is not None:
                 extra = f" | raw_usage={str(raw_usage)[:220]}"
         logger.info(
-            "[LLM Cache] 本次命中 %d/%d tokens (%.1f%%) | 输出 %d tokens | 累计命中率 %.1f%%%s",
+            "[LLM Cache] scope=%s | 命中 %d/%d (%.1f%%, 未命中 %d) | 输出 %d | 耗时 %s | 本会话 %.1f%% / 全局 %.1f%%%s",
+            scope_key,
             cached,
             inp,
             cur_rate,
+            miss,
             out,
+            elapsed_str,
+            scope_stats["total_hit_rate_pct"],
             total_stats["total_hit_rate_pct"],
             extra,
         )
@@ -755,14 +859,24 @@ class GroupLitePlugin(Star):
     async def cmd_stats(self, event: AstrMessageEvent) -> Any:
         """查看缓存稳定率、识图去重命中率与群记忆统计"""
         gid = self._get_group_id(event)
+        scope_key = gid or str(getattr(event, "unified_msg_origin", "global"))
         ctx_s = self.ctx_manager.get_stats()
         llm_s = self.llm_cache_tracker.get_stats()
+        scope_llm_s = self.llm_cache_tracker.get_stats(scope_key)
         vis_s = self.vision.get_stats()
         db_s = self.db.get_stats(gid or None)
 
         if llm_s["responses_with_usage"] > 0:
+            scope_line = (
+                f"- 本会话缓存命中: {scope_llm_s['total_hit_rate_pct']}% "
+                f"(命中 {scope_llm_s['total_cached_tokens']:,} / 输入 {scope_llm_s['total_input_tokens']:,} tokens，"
+                f"{scope_llm_s['responses_with_usage']} 次)\n"
+                if scope_llm_s["responses_with_usage"] > 0
+                else ""
+            )
             llm_cache_line = (
-                f"- 大模型缓存命中: {llm_s['total_hit_rate_pct']}% "
+                f"{scope_line}"
+                f"- 全局缓存命中: {llm_s['total_hit_rate_pct']}% "
                 f"(累计命中 {llm_s['total_cached_tokens']:,} / 输入 {llm_s['total_input_tokens']:,} tokens，"
                 f"输出 {llm_s['total_output_tokens']:,} tokens，统计 {llm_s['responses_with_usage']} 次)\n"
                 f"- 最近一次调用: 命中 {llm_s['last_cached_tokens']:,} / {llm_s['last_input_tokens']:,} tokens "

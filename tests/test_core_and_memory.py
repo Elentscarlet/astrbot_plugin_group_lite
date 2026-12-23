@@ -89,7 +89,7 @@ class TestMemoryAndBuffer(unittest.TestCase):
         self.assertEqual(self.db.get_image_cache("hash_abc"), "一只戴墨镜的橘猫表情包")
 
         # 召回并格式化动态块
-        retriever = MemoryRetriever(self.db, top_k=3, max_chars=500)
+        retriever = MemoryRetriever(self.db, top_k=3, max_chars=500, dedup_turns=3)
         block = asyncio.run(
             retriever.build_injection_block(
                 group_id="g1",
@@ -104,6 +104,34 @@ class TestMemoryAndBuffer(unittest.TestCase):
         self.assertIn("小明", block)
         self.assertIn("火锅", block)
         self.assertIn("火锅照片", block)
+        self.assertIn("饿了", block)
+
+        # 紧接着第 2 轮重复查询：已注入过的画像与记忆应去重，不再重复占用 Token
+        block2 = asyncio.run(
+            retriever.build_injection_block(
+                group_id="g1",
+                user_id="u1",
+                query="晚上吃火锅吗",
+                recent_buffer_lines=["[16:01] 小红(u2): 我也去"],
+                current_time_str="2026-12-18 16:31",
+            )
+        )
+        self.assertNotIn("当前发言人画像", block2)
+        self.assertNotIn("重辣火锅", block2)
+        self.assertIn("我也去", block2)
+
+        # 块状截断后重置去重缓存：画像与记忆应允许重新注入
+        retriever.reset_injection_cache("g1")
+        block3 = asyncio.run(
+            retriever.build_injection_block(
+                group_id="g1",
+                user_id="u1",
+                query="晚上吃火锅吗",
+                current_time_str="2026-12-18 16:32",
+            )
+        )
+        self.assertIn("当前发言人画像", block3)
+        self.assertIn("重辣火锅", block3)
 
     def test_buffer_and_limiter(self) -> None:
         buf = GroupMessageBuffer(max_size=5)
@@ -112,6 +140,16 @@ class TestMemoryAndBuffer(unittest.TestCase):
         recent = buf.get_recent("g1", 3)
         self.assertEqual(len(recent), 3)
         self.assertIn("msg6", recent[-1].format_line())
+
+        # 增量消费旁听消息：排除刚触发的 msg6，且下一轮不重复吐出旧消息
+        inc1 = buf.pop_new_for_injection("g1", limit=8, exclude_user_id="u6", exclude_content="msg6")
+        self.assertEqual([m.content for m in inc1], ["msg2", "msg3", "msg4", "msg5"])
+        inc2 = buf.pop_new_for_injection("g1", limit=8)
+        self.assertEqual(inc2, [])
+        buf.push("g1", "u8", "nick8", "新旁听消息")
+        inc3 = buf.pop_new_for_injection("g1", limit=8)
+        self.assertEqual([m.content for m in inc3], ["新旁听消息"])
+
         batch = buf.pop_unsummarized_batch("g1")
         self.assertEqual(len(batch), 5)
         self.assertEqual(buf.get_unsummarized_count("g1"), 0)
@@ -160,7 +198,7 @@ class TestLLMCacheTracker(unittest.TestCase):
             usage=SimpleNamespace(input_cached=2000, input_other=500, output=100),
             raw_completion=None,
         )
-        self.assertEqual(tracker.record(r1), (2500, 2000, 100))
+        self.assertEqual(tracker.record(r1, scope_key="group_a"), (2500, 2000, 100))
 
         # 2. OpenAI / DeepSeek raw_completion (prompt_tokens_details.cached_tokens)
         r2 = SimpleNamespace(
@@ -173,7 +211,7 @@ class TestLLMCacheTracker(unittest.TestCase):
                 )
             ),
         )
-        self.assertEqual(tracker.record(r2), (3000, 2400, 200))
+        self.assertEqual(tracker.record(r2, scope_key="private_b"), (3000, 2400, 200))
 
         # 3. DeepSeek prompt_cache_hit_tokens 补充到未映射 cached 的 resp.usage
         r3 = SimpleNamespace(
@@ -187,7 +225,7 @@ class TestLLMCacheTracker(unittest.TestCase):
                 }
             },
         )
-        self.assertEqual(tracker.record(r3), (1000, 800, 50))
+        self.assertEqual(tracker.record(r3, scope_key="group_a"), (1000, 800, 50))
 
         # 4. Anthropic 风格
         r4 = SimpleNamespace(
@@ -222,6 +260,15 @@ class TestLLMCacheTracker(unittest.TestCase):
         self.assertEqual(stats["total_cached_tokens"], 5200)
         self.assertEqual(stats["total_hit_rate_pct"], 80.0)
         self.assertEqual(stats["last_hit_rate_pct"], 80.0)
+
+        # 按会话拆分的统计应独立准确
+        ga = tracker.get_stats("group_a")
+        self.assertEqual(ga["responses_with_usage"], 2)
+        self.assertEqual(ga["total_input_tokens"], 3500)
+        self.assertEqual(ga["total_cached_tokens"], 2800)
+        pb = tracker.get_stats("private_b")
+        self.assertEqual(pb["responses_with_usage"], 1)
+        self.assertEqual(pb["total_input_tokens"], 3000)
 
 
 if __name__ == "__main__":

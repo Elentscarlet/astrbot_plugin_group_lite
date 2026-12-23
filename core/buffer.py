@@ -15,6 +15,7 @@ class BufferedMessage:
     timestamp: float = field(default_factory=time.time)
     image_notes: list[str] = field(default_factory=list)
     summarized: bool = False
+    seq: int = 0
 
     def format_line(self) -> str:
         t_str = time.strftime("%H:%M", time.localtime(self.timestamp))
@@ -35,6 +36,8 @@ class GroupMessageBuffer:
         self._max_size = max(4, max_size)
         self._buffers: dict[str, deque[BufferedMessage]] = {}
         self._unsummarized_counts: dict[str, int] = {}
+        self._seq_counters: dict[str, int] = {}
+        self._last_injected_seq: dict[str, int] = {}
 
     def resize(self, max_size: int) -> None:
         self._max_size = max(4, max_size)
@@ -53,11 +56,14 @@ class GroupMessageBuffer:
         if dq is None:
             dq = deque(maxlen=self._max_size)
             self._buffers[group_id] = dq
+        next_seq = self._seq_counters.get(group_id, 0) + 1
+        self._seq_counters[group_id] = next_seq
         msg = BufferedMessage(
             user_id=user_id,
             nickname=nickname or user_id,
             content=content,
             image_notes=list(image_notes or []),
+            seq=next_seq,
         )
         dq.append(msg)
         self._unsummarized_counts[group_id] = self._unsummarized_counts.get(group_id, 0) + 1
@@ -68,6 +74,41 @@ class GroupMessageBuffer:
         if not dq or limit <= 0:
             return []
         return list(dq)[-limit:]
+
+    def pop_new_for_injection(
+        self,
+        group_id: str,
+        limit: int = 8,
+        *,
+        exclude_user_id: str = "",
+        exclude_content: str = "",
+    ) -> list[BufferedMessage]:
+        """增量获取自上次注入以来的新旁听消息，并排除当前触发本轮对话的同一条消息。"""
+        dq = self._buffers.get(group_id)
+        if not dq or limit <= 0:
+            return []
+
+        last_seq = self._last_injected_seq.get(group_id, 0)
+        new_msgs = [m for m in dq if m.seq > last_seq]
+        # 无论是否排除了当前触发消息，都将游标推进到当前队列最新序号，避免下轮重复注入
+        self._last_injected_seq[group_id] = dq[-1].seq
+
+        if not new_msgs:
+            return []
+
+        # 排除刚刚触发本轮 LLM 请求的同一条消息（避免与 req.prompt 重复）
+        if exclude_user_id or exclude_content:
+            norm_excl = exclude_content.strip()
+            last_msg = new_msgs[-1]
+            same_user = (not exclude_user_id) or (last_msg.user_id == exclude_user_id)
+            msg_text = last_msg.content.strip()
+            same_text = bool(norm_excl) and (
+                msg_text == norm_excl or norm_excl.endswith(msg_text) or msg_text.endswith(norm_excl)
+            )
+            if same_user and same_text and (time.time() - last_msg.timestamp) <= 15.0:
+                new_msgs = new_msgs[:-1]
+
+        return new_msgs[-limit:]
 
     def get_unsummarized_count(self, group_id: str) -> int:
         return self._unsummarized_counts.get(group_id, 0)
@@ -85,3 +126,5 @@ class GroupMessageBuffer:
     def clear_group(self, group_id: str) -> None:
         self._buffers.pop(group_id, None)
         self._unsummarized_counts.pop(group_id, None)
+        self._seq_counters.pop(group_id, None)
+        self._last_injected_seq.pop(group_id, None)

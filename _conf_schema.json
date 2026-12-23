@@ -24,6 +24,11 @@
         "type": "bool",
         "default": true
       },
+      "enable_private_chunk_eviction": {
+        "description": "对私聊会话同样启用块状上下文淘汰（防止私聊上下文无限膨胀或触发原生滑动窗口导致缓存失效）",
+        "type": "bool",
+        "default": true
+      },
       "max_turns": {
         "description": "触发块状淘汰的最大对话轮数（建议把 AstrBot 原生上下文上限设得比此值大）",
         "type": "int",
@@ -36,11 +41,6 @@
       },
       "inject_current_time": {
         "description": "是否在当轮动态尾部注入当前时间（不污染 system_prompt 前缀）",
-        "type": "bool",
-        "default": true
-      },
-      "strip_dynamic_from_system": {
-        "description": "是否尽力保留纯净静态 system_prompt（避免插件自身向 system_prompt 拼接动态块）",
         "type": "bool",
         "default": true
       }

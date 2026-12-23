@@ -243,8 +243,19 @@ def extract_llm_usage(resp: Any) -> tuple[int, int, int] | None:
     return None
 
 
-class LLMCacheTracker:
-    """累计统计大模型服务端真实返回的 Prompt Cache 命中 Token。"""
+class _CacheCounter:
+    """单个维度（全局或单个会话）的 Prompt Cache 统计计数器。"""
+
+    __slots__ = (
+        "responses_with_usage",
+        "responses_without_usage",
+        "total_input_tokens",
+        "total_cached_tokens",
+        "total_output_tokens",
+        "last_input_tokens",
+        "last_cached_tokens",
+        "last_output_tokens",
+    )
 
     def __init__(self) -> None:
         self.responses_with_usage: int = 0
@@ -256,12 +267,7 @@ class LLMCacheTracker:
         self.last_cached_tokens: int = 0
         self.last_output_tokens: int = 0
 
-    def record(self, resp: Any) -> tuple[int, int, int] | None:
-        parsed = extract_llm_usage(resp)
-        if parsed is None:
-            self.responses_without_usage += 1
-            return None
-        inp, cached, out = parsed
+    def add_usage(self, inp: int, cached: int, out: int) -> None:
         self.responses_with_usage += 1
         self.total_input_tokens += inp
         self.total_cached_tokens += cached
@@ -269,9 +275,11 @@ class LLMCacheTracker:
         self.last_input_tokens = inp
         self.last_cached_tokens = cached
         self.last_output_tokens = out
-        return parsed
 
-    def get_stats(self) -> dict[str, Any]:
+    def add_missing(self) -> None:
+        self.responses_without_usage += 1
+
+    def to_dict(self) -> dict[str, Any]:
         total_rate = (
             round(self.total_cached_tokens / self.total_input_tokens * 100, 1)
             if self.total_input_tokens > 0
@@ -294,3 +302,70 @@ class LLMCacheTracker:
             "last_output_tokens": self.last_output_tokens,
             "last_hit_rate_pct": last_rate,
         }
+
+
+class LLMCacheTracker:
+    """累计统计大模型服务端真实返回的 Prompt Cache 命中 Token（支持全局与按会话拆分）。"""
+
+    def __init__(self) -> None:
+        self._global = _CacheCounter()
+        self._scopes: dict[str, _CacheCounter] = {}
+
+    @property
+    def responses_with_usage(self) -> int:
+        return self._global.responses_with_usage
+
+    @property
+    def responses_without_usage(self) -> int:
+        return self._global.responses_without_usage
+
+    @property
+    def total_input_tokens(self) -> int:
+        return self._global.total_input_tokens
+
+    @property
+    def total_cached_tokens(self) -> int:
+        return self._global.total_cached_tokens
+
+    @property
+    def total_output_tokens(self) -> int:
+        return self._global.total_output_tokens
+
+    @property
+    def last_input_tokens(self) -> int:
+        return self._global.last_input_tokens
+
+    @property
+    def last_cached_tokens(self) -> int:
+        return self._global.last_cached_tokens
+
+    @property
+    def last_output_tokens(self) -> int:
+        return self._global.last_output_tokens
+
+    def record(self, resp: Any, scope_key: str | None = None) -> tuple[int, int, int] | None:
+        parsed = extract_llm_usage(resp)
+        scope_counter: _CacheCounter | None = None
+        if scope_key:
+            scope_counter = self._scopes.get(scope_key)
+            if scope_counter is None:
+                scope_counter = _CacheCounter()
+                self._scopes[scope_key] = scope_counter
+
+        if parsed is None:
+            self._global.add_missing()
+            if scope_counter is not None:
+                scope_counter.add_missing()
+            return None
+
+        inp, cached, out = parsed
+        self._global.add_usage(inp, cached, out)
+        if scope_counter is not None:
+            scope_counter.add_usage(inp, cached, out)
+        return parsed
+
+    def get_stats(self, scope_key: str | None = None) -> dict[str, Any]:
+        if scope_key:
+            counter = self._scopes.get(scope_key)
+            return counter.to_dict() if counter is not None else _CacheCounter().to_dict()
+        return self._global.to_dict()
