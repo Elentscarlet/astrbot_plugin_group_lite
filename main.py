@@ -372,23 +372,21 @@ class GroupLitePlugin(Star):
             not group_id and bool(self._cache_cfg.get("enable_private_chunk_eviction", True))
         )
 
-        # 1. 块状上下文淘汰（群聊与可选私聊均支持，核心提缓存与控长手段）
+        # 1. 块状上下文淘汰（纯内存块对齐裁切，不中途写回框架会话库，兼容 AstrBot 乐观锁）
         if (
             (is_group_enabled or is_private_evict_enabled)
             and self._cache_cfg.get("enable_chunk_eviction", True)
             and isinstance(req.contexts, list)
         ):
-            evict_res = self.ctx_manager.process_contexts(req.contexts)
+            evict_res = self.ctx_manager.process_contexts(req.contexts, scope=scope_key)
             if evict_res.evicted:
                 logger.info(
-                    "[Chunk Evict] scope=%s | 淘汰最旧 %d 轮，保留 %d 条消息",
+                    "[Chunk Evict] scope=%s | 块对齐裁切最旧 %d 轮，保留 %d 条消息",
                     scope_key,
                     evict_res.evicted_turns,
                     evict_res.kept_count,
                 )
-                # 同步尽力回写 AstrBot 会话存储，保证后续轮次前缀保持稳定
-                self._spawn_bg(self._sync_conversation_history(event, list(req.contexts)))
-                # 仅群聊场景将淘汰的旧对话块后台异步提炼为群记忆，并重置近期注入去重缓存
+                # 仅群聊场景将新淘汰的旧对话块后台异步提炼为群记忆，并重置近期注入去重缓存
                 if is_group_enabled:
                     self.retriever.reset_injection_cache(group_id)
                     if self._mem_cfg.get("enabled", True) and evict_res.evicted_messages:
